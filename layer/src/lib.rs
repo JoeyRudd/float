@@ -1,5 +1,7 @@
 //! A Vulkan layer that puts Float's FPS number into a game's own frames.
 //!
+//! Shelved: Float no longer sends it a picture.
+//!
 //! Layers are Vulkan's own way to add something between a game and the driver. The
 //! number becomes part of the frame, so Windows sees one picture and variable refresh
 //! rate keeps working, which no window over the game managed at high refresh rates.

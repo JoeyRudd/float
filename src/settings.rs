@@ -46,16 +46,11 @@ choices! {
         Load "load" "PC load",
         Timer "timer" "Timer",
         Mic "mic" "Mic",
-        Fps "fps" "FPS",
     }
 }
 choices! {
     /// What shows while nothing is playing.
     Idle { #[default] Hide "hide" "Hide", Clock "clock" "Clock", Load "load" "PC load", }
-}
-choices! {
-    /// Where the FPS counter goes.
-    Corner { Left "left" "Left", #[default] Right "right" "Right", }
 }
 choices! { OpenOn { #[default] Hover "hover" "Hovering", Click "click" "Clicking", } }
 
@@ -184,9 +179,6 @@ pub struct Settings {
     pub shift: bool,
     pub games: bool,
     pub shortcut: Shortcut,
-    /// The small counter while playing.
-    pub fps: bool,
-    pub corner: Corner,
     /// Minutes the next timer runs for.
     pub minutes: u32,
 }
@@ -205,8 +197,6 @@ impl Default for Settings {
             shift: true,
             games: true,
             shortcut: Shortcut::default(),
-            fps: false,
-            corner: Corner::default(),
             minutes: 5,
         }
     }
@@ -226,7 +216,7 @@ impl Settings {
         format!(
             "theme = {}\naccent = {}\nsize = {}\nanimation = {}\nupper bubble = {}\n\
              lower bubble = {}\nnothing playing = {}\nopen on = {}\ndim = {}\nshift = {}\n\
-             games = {}\nshortcut = {}\nfps counter = {}\ncounter corner = {}\ntimer minutes = {}\n",
+             games = {}\nshortcut = {}\ntimer minutes = {}\n",
             self.theme.key(),
             self.accent.key(),
             self.size.key(),
@@ -239,8 +229,6 @@ impl Settings {
             yes(self.shift),
             yes(self.games),
             self.shortcut.name(),
-            yes(self.fps),
-            self.corner.key(),
             self.minutes,
         )
     }
@@ -280,8 +268,6 @@ impl Settings {
                 "shift" => put(&mut s.shift, yes(v)),
                 "games" => put(&mut s.games, yes(v)),
                 "shortcut" => put(&mut s.shortcut, Shortcut::read(v)),
-                "fps counter" => put(&mut s.fps, yes(v)),
-                "counter corner" => put(&mut s.corner, Corner::read(v)),
                 "timer minutes" => {
                     put(&mut s.minutes, v.parse().ok().filter(|m| (1..=LONGEST).contains(m)))
                 }
@@ -337,8 +323,6 @@ mod tests {
             shift: false,
             games: false,
             shortcut: Shortcut { ctrl: true, alt: false, shift: true, key: Key::F(9) },
-            fps: true,
-            corner: Corner::Left,
             minutes: 25,
         }
     }
@@ -367,6 +351,9 @@ mod tests {
         // Both bubbles the same.
         let s = Settings::from_text("upper bubble = mic\nlower bubble = mic");
         assert_ne!(s.bubbles[0], s.bubbles[1]);
+        // Saved by a version that still had an FPS bubble.
+        let s = Settings::from_text("upper bubble = fps\nlower bubble = clock\nfps counter = yes");
+        assert_eq!(s.bubbles, [Bubble::Load, Bubble::Clock]);
     }
 
     #[test]

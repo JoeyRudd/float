@@ -161,7 +161,8 @@ impl Renderer {
             if let Some(l) = &mut s.layer
                 && l.content == Content::Play
             {
-                let moving = motion != Motion::Off && scene.model.playing() && !scene.model.quiet;
+                // Also while dimmed. Bars that stand still look like a frozen app.
+                let moving = motion != Motion::Off && scene.model.playing();
                 l.set_bars(d, scene.model.accent(), scale, moving)?;
             }
         }
