@@ -5,13 +5,12 @@ A floating dynamic notch for Windows desktops, written in native Rust.
 ![The open notch over a game](design/game-overlay.jpg)
 
 `BRIEF.md` has the goals, rules and build order. `design/prototype.html` is the
-source of truth for how Float looks and moves.
+source of truth for how Float looks and moves, and `design/fps.html` for the FPS counter.
 
 ## Status
 
-Build steps 1 and 2 of 4, and most of step 3: the window, motion and game shortcut, live
-music, volume, mic, PC load and clock, the timer, file drop and the settings window. The
-FPS counter is designed in `design/fps.html` but not built yet.
+Build steps 1 to 3 of 4: the window, motion and game shortcut, live music, volume, mic, PC
+load and clock, the timer, file drop, the settings window and the FPS counter.
 
 Music comes from the Windows media controls, so it works with any app that reports to
 them, such as Spotify or a browser tab.
@@ -33,6 +32,10 @@ has Settings, the timer and Quit.
 - **Files:** drag files onto the notch, or onto the top edge of the screen when it is
   hidden. Drag the file icon out again when you need them. Float only remembers where the
   files are, until it quits. It never copies or moves them.
+- **FPS:** turn on the counter in Settings, Games, or put FPS in a bubble. Float counts the
+  frames Windows announces (ETW), as PresentMon does, and never touches the game. Windows
+  only allows that for the Performance Log Users group, so the first time it asks an
+  administrator to add you, and you sign out and back in once.
 
 Settings are kept in `%APPDATA%\Float\settings.txt`.
 
@@ -48,6 +51,7 @@ cargo run --release --example probe -- check
 cargo run --release --example probe -- live
 cargo run --release --example probe -- settings
 cargo run --release --example probe -- files
+cargo run --release --example probe -- fps
 cargo run --release --example probe -- measure
 ```
 
@@ -55,7 +59,8 @@ cargo run --release --example probe -- measure
 for a few seconds. `live` plays a silent stand-in song, nudges the volume and mutes the
 mic, then puts them back. `settings` clicks through the settings window and presses keys.
 `files` drags a file in and out with the real pointer and runs a one minute timer.
-`measure` reports RAM and CPU. Your own settings are left alone.
+`fps` compares the counter with fullscreen DirectX and OpenGL windows that know their own
+rate. `measure` reports RAM and CPU. Your own settings are left alone.
 
 ## Measurements
 
@@ -66,11 +71,12 @@ Windows counts CPU time in steps of about 0.17% here, so small figures are rough
 | State | RAM | CPU, share of one core |
 |---|---|---|
 | Playing, dimmed | 8.8 MB | 0.000% |
-| Playing, timer counting | 9.1 MB | 0.000% |
-| Open, playing | 14.0 MB | 0.69% |
-| Hidden, after being open | 14.1 MB | 0.000% |
+| Playing, timer counting | 9.2 MB | 0.000% |
+| Open, playing | 14.0 MB | 0.35% |
+| Hidden, after being open | 14.0 MB | 0.000% |
 | Settings window open | 22.2 MB | 0.000% |
-| Hidden, after closing settings | 14.8 MB | 0.000% |
+| Hidden, after closing settings | 14.8 MB | 0.17% |
+| Counting frames in a 144 FPS game | 10.4 MB | 0.17% |
 
 Float draws with the Windows software driver (WARP) because the graphics card driver
 added 15 to 19 MB in step 1. Set `FLOAT_GPU=1` to compare. Work done by the Windows

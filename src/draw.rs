@@ -123,7 +123,7 @@ impl Canvas<'_> {
                 self.text(&[span(&m.time, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
             }
             Content::Load => {
-                let [cpu, gpu, ram] = [m.load.cpu, m.load.gpu, m.load.ram].map(percent);
+                let [cpu, gpu, ram] = [m.load.cpu, m.load.gpu, m.load.ram].map(number);
                 let parts = [("CPU ", &*cpu), ("GPU ", &*gpu), ("RAM ", &*ram)];
                 let mut widths = [0.0; 3];
                 for (at, (k, v)) in widths.iter_mut().zip(parts) {
@@ -227,6 +227,7 @@ impl Canvas<'_> {
                 };
                 self.bubble(label, &clock(m.timer_left(now).ceil()))
             }
+            Content::Bubble(Bubble::Fps) => self.bubble("FPS", &number(m.fps)),
             Content::Bubble(Bubble::Mic) => self.bubble(
                 "Mic",
                 match m.levels.mic_muted {
@@ -236,7 +237,7 @@ impl Canvas<'_> {
                 },
             ),
             Content::Bubble(Bubble::Load) => {
-                let (cpu, gpu) = (percent(m.load.cpu), percent(m.load.gpu));
+                let (cpu, gpu) = (number(m.load.cpu), number(m.load.gpu));
                 let sides = [("CPU ", &cpu, At::Left(16.0)), ("GPU ", &gpu, At::Right(w - 16.0))];
                 for (k, v, at) in sides {
                     let k = span(k, 13.0, 500, self.look.muted);
@@ -553,6 +554,7 @@ fn rounded(l: f32, t: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }
 }
 
-fn percent(v: Option<u32>) -> String {
+/// A whole number, or a dash while there is none.
+fn number(v: Option<u32>) -> String {
     v.map_or("–".into(), |v| v.to_string())
 }
