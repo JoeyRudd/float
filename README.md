@@ -36,6 +36,10 @@ has Settings, the timer and Quit.
   frames Windows announces (ETW), as PresentMon does, and never touches the game. Windows
   only allows that for the Performance Log Users group, so the first time it asks an
   administrator to add you, and you sign out and back in once.
+  **Known problem:** anything Float shows over a game, the counter or the open notch, can
+  upset variable refresh rate (VRR). On the PC below it does at 1440p 320 Hz. In tests with
+  a stand-in counter it did not at 240 Hz or lower. `layer/` tries a way around this for
+  Vulkan games. It is an experiment, and nothing installs it yet.
 
 Settings are kept in `%APPDATA%\Float\settings.txt`.
 
