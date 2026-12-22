@@ -18,5 +18,9 @@ mod policy;
 mod prefs;
 mod render;
 pub mod settings;
+// Float only writes. Reading is for the layer.
+#[allow(dead_code)]
+#[path = "../layer/src/shared.rs"]
+mod shared;
 mod startup;
 mod theme;

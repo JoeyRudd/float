@@ -1,7 +1,9 @@
 //! The small FPS number in a corner of the screen while playing.
 //!
-//! An ordinary see-through window that ignores the mouse. It exists only while there is
-//! a number to show, and is redrawn only when the number changes.
+//! Usually an ordinary see-through window that ignores the mouse. Any window over a game
+//! can upset variable refresh rate, so where the Vulkan layer is at work the number goes
+//! into the game's own frames instead. Either way it exists only while there is a number
+//! to show, and is redrawn only when the number changes.
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -15,6 +17,7 @@ use windows_numerics::Matrix3x2;
 
 use crate::draw::{At, Canvas, Fonts, span};
 use crate::settings::{Corner, Theme};
+use crate::shared::{self, Picture, Shared};
 use crate::theme::Palette;
 
 pub const CLASS: PCWSTR = w!("FloatCounter");
@@ -26,15 +29,33 @@ const GAP: f64 = 12.0;
 const DIM: f32 = 0.55;
 
 pub struct Counter {
-    hwnd: HWND,
     d2d: ID2D1Factory1,
-    drawn: Option<(u32, Theme, i32)>,
+    place: Place,
+    drawn: Option<Drawn>,
+}
+
+/// Number, theme, width, corner and OLED shift.
+type Drawn = (u32, Theme, i32, Corner, (i32, i32));
+
+enum Place {
+    /// A window over the game.
+    Over(HWND),
+    /// In the game's own frames, by way of the layer in `layer/`.
+    Inside(Shared, u32),
 }
 
 impl Drop for Counter {
     fn drop(&mut self) {
-        let _ = unsafe { DestroyWindow(self.hwnd) };
+        match &self.place {
+            Place::Over(hwnd) => drop(unsafe { DestroyWindow(*hwnd) }),
+            Place::Inside(shared, _) => shared.write(0, &Picture::default()),
+        }
     }
+}
+
+/// Whether the layer is at work in this game.
+pub fn fits_inside(pid: u32) -> bool {
+    Shared::open(&shared::sign(pid)).is_some()
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -42,8 +63,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 impl Counter {
-    pub fn new() -> Result<Self> {
+    /// For the game with this process id, inside its frames if that is possible.
+    pub fn new(game: Option<u32>) -> Result<Self> {
         unsafe {
+            let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            if let Some(pid) = game.filter(|pid| fits_inside(*pid))
+                && let Some(shared) = Shared::create(Shared::NAME)
+            {
+                return Ok(Self { d2d, place: Place::Inside(shared, pid), drawn: None });
+            }
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             // Does nothing the second time.
             RegisterClassW(&WNDCLASSW {
@@ -60,9 +88,18 @@ impl Counter {
             let on = Some(instance);
             let hwnd =
                 CreateWindowExW(ex, CLASS, w!(""), WS_POPUP, 0, 0, 0, 0, None, None, on, None)?;
-            let d2d = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                .inspect_err(|_| drop(DestroyWindow(hwnd)))?;
-            Ok(Self { hwnd, d2d, drawn: None })
+            Ok(Self { d2d, place: Place::Over(hwnd), drawn: None })
+        }
+    }
+
+    pub fn is_inside(&self) -> bool {
+        matches!(self.place, Place::Inside(..))
+    }
+
+    /// Without this now and then, the layer takes the number away.
+    pub fn beat(&self) {
+        if let Place::Inside(shared, _) = &self.place {
+            shared.beat();
         }
     }
 
@@ -84,27 +121,54 @@ impl Counter {
             Corner::Right => screen.right - px(GAP) + 1 - w,
         };
         let at = POINT { x: x + dx, y: screen.top + px(GAP) - 1 + dy };
+        let new = (fps, theme, w, corner, (dx, dy));
+        let changed = self.drawn != Some(new);
+        let look = theme.palette();
         unsafe {
-            let new = (fps, theme, w);
-            if self.drawn != Some(new) {
-                self.draw(fps, at, (w, h), k as f32, theme.palette(), fonts)?;
-                self.drawn = Some(new);
-                // Also what the probe reads.
-                let _ = SetWindowTextW(self.hwnd, &HSTRING::from(fps.to_string()));
+            match &self.place {
+                Place::Over(hwnd) => {
+                    if changed {
+                        self.draw(fps, (w, h), k as f32, look, fonts, |hdc, _| {
+                            update(*hwnd, hdc, at, (w, h))
+                        })?;
+                        // Also what the probe reads.
+                        let _ = SetWindowTextW(*hwnd, &HSTRING::from(fps.to_string()));
+                    }
+                    let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                    SetWindowPos(*hwnd, Some(HWND_TOPMOST), at.x, at.y, 0, 0, flags)?;
+                }
+                Place::Inside(shared, pid) if changed => {
+                    let right = corner == Corner::Right;
+                    let side = if right { screen.right - w - at.x } else { at.x - screen.left };
+                    let mut picture = Picture {
+                        width: w as u32,
+                        height: h as u32,
+                        top: (at.y - screen.top).max(0) as u32,
+                        side: side.max(0) as u32,
+                        right,
+                        pixels: Vec::new(),
+                    };
+                    self.draw(fps, (w, h), k as f32, look, fonts, |_, bits| {
+                        picture.pixels = bits.to_vec();
+                        Ok(())
+                    })?;
+                    shared.write(*pid, &picture);
+                }
+                Place::Inside(..) => {}
             }
-            let flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            SetWindowPos(self.hwnd, Some(HWND_TOPMOST), at.x, at.y, 0, 0, flags)
         }
+        self.drawn = Some(new);
+        Ok(())
     }
 
     unsafe fn draw(
         &self,
         fps: u32,
-        at: POINT,
         (w, h): (i32, i32),
         k: f32,
         look: &'static Palette,
         fonts: &Fonts,
+        then: impl FnOnce(HDC, &[u32]) -> Result<()>,
     ) -> Result<()> {
         unsafe {
             let info = BITMAPINFO {
@@ -123,23 +187,8 @@ impl Counter {
             let hdc = CreateCompatibleDC(None);
             let old = SelectObject(hdc, bitmap.into());
             let done = self.paint(fps, hdc, (w, h), k, look, fonts).and_then(|_| {
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                    ..Default::default()
-                };
-                UpdateLayeredWindow(
-                    self.hwnd,
-                    None,
-                    Some(&at),
-                    Some(&SIZE { cx: w, cy: h }),
-                    Some(hdc),
-                    Some(&POINT::default()),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                )
+                let _ = GdiFlush();
+                then(hdc, std::slice::from_raw_parts(bits.cast::<u32>(), (w * h) as usize))
             });
             SelectObject(hdc, old);
             let _ = DeleteDC(hdc);
@@ -193,6 +242,29 @@ impl Counter {
             dc.EndDraw(None, None)?;
             drawn
         }
+    }
+}
+
+/// Give the window its new picture.
+unsafe fn update(hwnd: HWND, hdc: HDC, at: POINT, (w, h): (i32, i32)) -> Result<()> {
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+        ..Default::default()
+    };
+    unsafe {
+        UpdateLayeredWindow(
+            hwnd,
+            None,
+            Some(&at),
+            Some(&SIZE { cx: w, cy: h }),
+            Some(hdc),
+            Some(&POINT::default()),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        )
     }
 }
 

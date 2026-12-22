@@ -87,6 +87,7 @@ Look, Contents, Behaviour, Screen care, Games. Changes apply at once and briefly
 
 - Only an ordinary topmost window and `RegisterHotKey`.
 - Never inject, hook graphics, read game memory, install a driver or use a low-level keyboard hook.
+- One exception, being tried out: the FPS number may be drawn into a Vulkan game's own frames by the Vulkan layer in `layer/`, only in games on its list, and never in online games with anti-cheat. A window over a game upsets variable refresh rate at high refresh rates. The layer copies a picture in, and reads nothing from the game.
 - FPS comes from Windows event tracing (ETW), as PresentMon does. It needs admin rights or Performance Log Users membership; ask only when FPS is turned on.
 - Nothing shows in games until the shortcut is pressed, unless the FPS counter is on.
 - No promise can be made for every anti-cheat. Exclusive fullscreen may hide the overlay; recommend borderless.
