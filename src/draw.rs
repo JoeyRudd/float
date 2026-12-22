@@ -9,15 +9,10 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::art::{Art, SIDE};
 use crate::layout::{BUTTONS, Button, Content, VOLUME, seek_bar};
-use crate::model::{Model, clock};
+use crate::model::{Model, clock, name_of};
 use crate::path::{self, Cmd};
-
-pub const NOTCH: u32 = 0x000000;
-const TEXT: u32 = 0xe6e5e2;
-const MUTED: u32 = 0x96948f;
-const TRACK: u32 = 0x2b2a28;
-const HOVER: u32 = 0x262523;
-const RED: u32 = 0xf0705a;
+use crate::settings::Bubble;
+use crate::theme::Palette;
 
 const PREV: &str = "M18 6v12l-9-6zM6 6h2v12H6z";
 const PLAY: &str = "M8 5v14l11-7z";
@@ -29,8 +24,10 @@ const PHONES: &str = "M4 18v-5a8 8 0 0 1 16 0v5M4 14h3v6H4zM17 14h3v6h-3z";
 const BOX: &str = "M6 3h12v18H6zM12 7h.01M9 14a3 3 0 1 0 6 0a3 3 0 1 0-6 0";
 const MIC: &str = "M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0zM5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3";
 const SLASH: &str = "M4 4l16 16";
+const PAPER: &str = "M6 3h8l4 4v14H6zM14 3v4h4";
 #[cfg(test)]
-pub const ICONS: [&str; 10] = [PREV, PLAY, PAUSE, NEXT, SPEAKER, WAVES, PHONES, BOX, MIC, SLASH];
+pub const ICONS: [&str; 11] =
+    [PREV, PLAY, PAUSE, NEXT, SPEAKER, WAVES, PHONES, BOX, MIC, SLASH, PAPER];
 
 static FONT: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
 
@@ -39,19 +36,19 @@ pub fn color(rgb: u32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: c(16), g: c(8), b: c(0), a: 1.0 }
 }
 
-struct Span<'a> {
+pub struct Span<'a> {
     text: &'a str,
     size: f32,
     weight: i32,
     color: u32,
 }
 
-const fn span(text: &str, size: f32, weight: i32, color: u32) -> Span<'_> {
+pub const fn span(text: &str, size: f32, weight: i32, color: u32) -> Span<'_> {
     Span { text, size, weight, color }
 }
 
 #[derive(Clone, Copy)]
-enum At {
+pub enum At {
     Left(f32),
     Middle(f32),
     Right(f32),
@@ -111,6 +108,7 @@ pub struct Canvas<'a> {
     pub fonts: &'a Fonts,
     /// Maps prototype pixels onto the surface.
     pub base: Matrix3x2,
+    pub look: &'static Palette,
 }
 
 impl Canvas<'_> {
@@ -122,18 +120,22 @@ impl Canvas<'_> {
         unsafe { self.dc.SetTransform(&self.base) };
         match what {
             Content::Clock => {
-                self.text(&[span(&m.time, 14.0, 600, TEXT)], At::Middle(w / 2.0), mid)
+                self.text(&[span(&m.time, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
             }
             Content::Load => {
                 let [cpu, gpu, ram] = [m.load.cpu, m.load.gpu, m.load.ram].map(percent);
                 let parts = [("CPU ", &*cpu), ("GPU ", &*gpu), ("RAM ", &*ram)];
                 let mut widths = [0.0; 3];
                 for (at, (k, v)) in widths.iter_mut().zip(parts) {
-                    *at = self.measure(&[span(k, 14.0, 500, MUTED), span(v, 14.0, 600, TEXT)])?;
+                    *at = self.measure(&[
+                        span(k, 14.0, 500, self.look.muted),
+                        span(v, 14.0, 600, self.look.text),
+                    ])?;
                 }
                 let mut x = (w - widths.iter().sum::<f32>() - 28.0) / 2.0;
                 for (width, (k, v)) in widths.iter().zip(parts) {
-                    let pair = [span(k, 14.0, 500, MUTED), span(v, 14.0, 600, TEXT)];
+                    let pair =
+                        [span(k, 14.0, 500, self.look.muted), span(v, 14.0, 600, self.look.text)];
                     self.text(&pair, At::Left(x), mid)?;
                     x += width + 14.0;
                 }
@@ -141,23 +143,29 @@ impl Canvas<'_> {
             }
             Content::Timer | Content::SideTimer => {
                 let left = clock(m.timer_left(now).ceil());
-                self.text(&[span(&left, 14.0, 600, TEXT)], At::Middle(w / 2.0), mid)
+                self.text(&[span(&left, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
             }
             Content::Play => {
                 self.cover(song.and_then(|s| s.art.as_deref()), 36.0)?;
-                self.fitted(&[span(title, 14.0, 600, TEXT)], 46.0, mid, 134.0)
+                self.fitted(&[span(title, 14.0, 600, self.look.text)], 46.0, mid, 134.0)
             }
             Content::Full => self.full(m, now, ptr),
             Content::Volume => {
                 let volume = m.levels.volume.unwrap_or(0);
-                self.icon(SPEAKER, 12.0, 9.0, 18.0, TEXT, true)?;
-                self.icon(SPEAKER, 12.0, 9.0, 18.0, TEXT, false)?;
+                self.icon(SPEAKER, 12.0, 9.0, 18.0, self.look.text, true)?;
+                self.icon(SPEAKER, 12.0, 9.0, 18.0, self.look.text, false)?;
                 if volume > 0 {
-                    self.icon(WAVES, 12.0, 9.0, 18.0, TEXT, false)?;
+                    self.icon(WAVES, 12.0, 9.0, 18.0, self.look.text, false)?;
                 }
-                self.bar(VOLUME.l as f32, 16.0, VOLUME.w as f32, volume as f32 / 100.0, TEXT)?;
+                self.bar(
+                    VOLUME.l as f32,
+                    16.0,
+                    VOLUME.w as f32,
+                    volume as f32 / 100.0,
+                    self.look.text,
+                )?;
                 let v = volume.to_string();
-                self.text(&[span(&v, 14.0, 600, TEXT)], At::Right(232.0), mid)
+                self.text(&[span(&v, 14.0, 600, self.look.text)], At::Right(232.0), mid)
             }
             Content::Mic => {
                 let muted = m.levels.mic_muted == Some(true);
@@ -166,9 +174,9 @@ impl Canvas<'_> {
                     Some(false) => "Mic live",
                     None => "No mic",
                 };
-                let label = [span(label, 14.0, 600, TEXT)];
+                let label = [span(label, 14.0, 600, self.look.text)];
                 let x = (w - self.measure(&label)? - 26.0) / 2.0;
-                let tint = if muted { RED } else { TEXT };
+                let tint = if muted { self.look.red } else { self.look.text };
                 self.icon(MIC, x, 9.0, 18.0, tint, false)?;
                 if muted {
                     self.icon(SLASH, x, 9.0, 18.0, tint, false)?;
@@ -176,16 +184,31 @@ impl Canvas<'_> {
                 self.text(&label, At::Left(x + 26.0), mid)
             }
             Content::File => {
-                let (a, b) = if m.dropped {
-                    ("brief.pdf kept", "Drag it out when you need it")
-                } else {
-                    ("Drop to keep here", "brief.pdf")
+                let (a, b) = match &m.incoming {
+                    Some(name) => ("Drop to keep here".into(), self.short(name, "", 13.0, 232.0)?),
+                    None if m.held.len() > 1 => {
+                        (name_of(&m.held) + " kept", "Drag them out when you need them".into())
+                    }
+                    None => (
+                        self.short(&name_of(&m.held), " kept", 14.0, 232.0)?,
+                        "Drag it out when you need it".into(),
+                    ),
                 };
-                self.text(&[span(a, 14.0, 600, TEXT)], At::Middle(w / 2.0), 27.0)?;
-                self.text(&[span(b, 13.0, 500, MUTED)], At::Middle(w / 2.0), 46.0)
+                let middle = At::Middle(w / 2.0);
+                self.text(&[span(&a, 14.0, 600, self.look.text)], middle, 27.0)?;
+                self.text(&[span(&b, 13.0, 500, self.look.muted)], middle, 46.0)
+            }
+            Content::Held | Content::HeldOpen => {
+                let size = if what == Content::Held { 18.0 } else { 22.0 };
+                let at = (w - size) / 2.0;
+                self.icon(PAPER, at, at, size, self.look.text, false)
+            }
+            Content::Done => {
+                let done = [span("Time’s up", 14.0, 600, self.look.text)];
+                self.text(&done, At::Middle(w / 2.0), mid)
             }
             Content::Output => {
-                let tint = if m.levels.can_switch { TEXT } else { MUTED };
+                let tint = if m.levels.can_switch { self.look.text } else { self.look.muted };
                 self.icon(
                     if m.levels.headphones { PHONES } else { BOX },
                     9.0,
@@ -195,18 +218,54 @@ impl Canvas<'_> {
                     false,
                 )
             }
-            Content::BubbleClock => {
-                self.text(&[span(&m.date, 13.0, 500, MUTED)], At::Left(16.0), mid)?;
-                self.text(&[span(&m.time, 16.0, 600, TEXT)], At::Right(w - 16.0), mid)
+            Content::Bubble(Bubble::Clock) => self.bubble(&m.date, &m.time),
+            Content::Bubble(Bubble::Timer) => {
+                let label = match m.timer {
+                    None => "Start",
+                    Some(t) if t.running() => "Timer",
+                    Some(_) => "Paused",
+                };
+                self.bubble(label, &clock(m.timer_left(now).ceil()))
             }
-            Content::BubbleLoad => {
-                fn pair<'a>(k: &'a str, v: &'a str) -> [Span<'a>; 2] {
-                    [span(k, 13.0, 500, MUTED), span(v, 14.0, 600, TEXT)]
+            Content::Bubble(Bubble::Mic) => self.bubble(
+                "Mic",
+                match m.levels.mic_muted {
+                    Some(true) => "Muted",
+                    Some(false) => "Live",
+                    None => "None",
+                },
+            ),
+            Content::Bubble(Bubble::Load) => {
+                let (cpu, gpu) = (percent(m.load.cpu), percent(m.load.gpu));
+                let sides = [("CPU ", &cpu, At::Left(16.0)), ("GPU ", &gpu, At::Right(w - 16.0))];
+                for (k, v, at) in sides {
+                    let k = span(k, 13.0, 500, self.look.muted);
+                    self.text(&[k, span(v, 14.0, 600, self.look.text)], at, mid)?;
                 }
-                self.text(&pair("CPU ", &percent(m.load.cpu)), At::Left(16.0), mid)?;
-                self.text(&pair("GPU ", &percent(m.load.gpu)), At::Right(w - 16.0), mid)
+                Ok(())
             }
         }
+    }
+
+    /// A bubble with a quiet label on the left and a value on the right.
+    fn bubble(&self, label: &str, value: &str) -> Result<()> {
+        self.text(&[span(label, 13.0, 500, self.look.muted)], At::Left(16.0), 26.0)?;
+        self.text(&[span(value, 16.0, 600, self.look.text)], At::Right(116.0), 26.0)
+    }
+
+    /// `name` and `end`, with the middle of the name cut out until it fits in `room`.
+    fn short(&self, name: &str, end: &str, size: f32, room: f32) -> Result<String> {
+        let all: Vec<char> = name.chars().collect();
+        let mut text = format!("{name}{end}");
+        let mut keep = all.len().min(80);
+        while self.measure(&[span(&text, size, 600, 0)])? > room && keep > 8 {
+            keep -= 1;
+            // Leave the end alone, since it says what kind of file it is.
+            let front: String = all[..keep - 7].iter().collect();
+            let back: String = all[all.len() - 7..].iter().collect();
+            text = format!("{front}…{back}{end}");
+        }
+        Ok(text)
     }
 
     fn full(&self, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
@@ -214,9 +273,9 @@ impl Canvas<'_> {
         self.cover(song.and_then(|s| s.art.as_deref()), 112.0)?;
         let title = song.map_or("Nothing playing", |s| &s.title);
         let artist = song.map_or("Play something to see it here", |s| &s.artist);
-        self.fitted(&[span(title, 17.0, 600, TEXT)], 132.0, 23.0, 192.0)?;
-        self.fitted(&[span(artist, 13.0, 500, MUTED)], 132.0, 43.0, 192.0)?;
-        let tint = if song.is_some() { TEXT } else { TRACK };
+        self.fitted(&[span(title, 17.0, 600, self.look.text)], 132.0, 23.0, 192.0)?;
+        self.fitted(&[span(artist, 13.0, 500, self.look.muted)], 132.0, 43.0, 192.0)?;
+        let tint = if song.is_some() { self.look.text } else { self.look.track };
         for (b, r) in BUTTONS {
             let (d, size) = match b {
                 Button::Prev => (PREV, 20.0),
@@ -236,26 +295,26 @@ impl Canvas<'_> {
                     radiusX: radius,
                     radiusY: radius,
                 };
-                unsafe { self.dc.FillEllipse(&circle, &self.brush(HOVER)?) };
+                unsafe { self.dc.FillEllipse(&circle, &self.brush(self.look.hover)?) };
             }
             let size = size * shrink;
             self.icon(d, cx - size / 2.0, cy - size / 2.0, size, tint, true)?;
         }
         let Some(song) = song.filter(|s| s.length > 0.0) else { return Ok(()) };
         let (at, bar) = (song.position(now), seek_bar(song.length));
-        self.text(&[span(&clock(at), 13.0, 500, MUTED)], At::Left(132.0), 88.0)?;
+        self.text(&[span(&clock(at), 13.0, 500, self.look.muted)], At::Left(132.0), 88.0)?;
         let done = (at / song.length) as f32;
-        self.bar(bar.l as f32, 86.0, bar.w as f32, done, song.accent())?;
-        self.text(&[span(&clock(song.length), 13.0, 500, MUTED)], At::Right(454.0), 88.0)
+        self.bar(bar.l as f32, 86.0, bar.w as f32, done, m.accent())?;
+        self.text(&[span(&clock(song.length), 13.0, 500, self.look.muted)], At::Right(454.0), 88.0)
     }
 
-    fn brush(&self, rgb: u32) -> Result<ID2D1SolidColorBrush> {
+    pub fn brush(&self, rgb: u32) -> Result<ID2D1SolidColorBrush> {
         unsafe { self.dc.CreateSolidColorBrush(&color(rgb), None) }
     }
 
     /// A 4 px progress bar.
     fn bar(&self, x: f32, y: f32, w: f32, done: f32, rgb: u32) -> Result<()> {
-        for (w, rgb) in [(w, TRACK), (w * done, rgb)] {
+        for (w, rgb) in [(w, self.look.track), (w * done, rgb)] {
             let r = w.min(4.0) / 2.0;
             let rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 4.0 },
@@ -285,13 +344,13 @@ impl Canvas<'_> {
         }
     }
 
-    fn measure(&self, spans: &[Span]) -> Result<f32> {
+    pub fn measure(&self, spans: &[Span]) -> Result<f32> {
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { self.layout(spans)?.GetMetrics(&mut m)? };
         Ok(m.widthIncludingTrailingWhitespace)
     }
 
-    fn text(&self, spans: &[Span], at: At, middle: f32) -> Result<()> {
+    pub fn text(&self, spans: &[Span], at: At, middle: f32) -> Result<()> {
         let l = self.layout(spans)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe { l.GetMetrics(&mut m)? };
@@ -302,13 +361,18 @@ impl Canvas<'_> {
         };
         let origin = Vector2 { x, y: middle - m.height / 2.0 };
         unsafe {
-            self.dc.DrawTextLayout(origin, &l, &self.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.dc.DrawTextLayout(
+                origin,
+                &l,
+                &self.brush(self.look.text)?,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
         }
         Ok(())
     }
 
     /// Left-aligned text that ends in "…" when it is wider than `room`.
-    fn fitted(&self, spans: &[Span], x: f32, middle: f32, room: f32) -> Result<()> {
+    pub fn fitted(&self, spans: &[Span], x: f32, middle: f32, room: f32) -> Result<()> {
         let l = self.layout(spans)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
@@ -321,7 +385,12 @@ impl Canvas<'_> {
             l.SetTrimming(&trim, &dots)?;
             l.GetMetrics(&mut m)?;
             let origin = Vector2 { x, y: middle - m.height / 2.0 };
-            self.dc.DrawTextLayout(origin, &l, &self.brush(TEXT)?, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.dc.DrawTextLayout(
+                origin,
+                &l,
+                &self.brush(self.look.text)?,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
         }
         Ok(())
     }
@@ -379,7 +448,7 @@ impl Canvas<'_> {
     }
 
     /// A 24-unit icon, filled or as a 1.8-unit rounded outline.
-    fn icon(&self, d: &str, x: f32, y: f32, size: f32, rgb: u32, fill: bool) -> Result<()> {
+    pub fn icon(&self, d: &str, x: f32, y: f32, size: f32, rgb: u32, fill: bool) -> Result<()> {
         let shape = self.geometry(d)?;
         let brush = self.brush(rgb)?;
         self.placed(x, y, size / 24.0, || unsafe {
@@ -404,11 +473,59 @@ impl Canvas<'_> {
         })
     }
 
+    /// A rounded box, filled.
+    pub fn fill(&self, l: f32, t: f32, w: f32, h: f32, r: f32, rgb: u32) -> Result<()> {
+        unsafe { self.dc.FillRoundedRectangle(&rounded(l, t, w, h, r), &self.brush(rgb)?) };
+        Ok(())
+    }
+
+    /// The outline of a rounded box, drawn `out` px outside it.
+    pub fn ring(&self, b: [f32; 5], out: f32, thick: f32, rgb: u32) -> Result<()> {
+        let (by, brush) = (out + thick / 2.0, self.brush(rgb)?);
+        let [l, t, w, h, r] = b;
+        let shape = rounded(l - by, t - by, w + 2.0 * by, h + 2.0 * by, r + by);
+        unsafe { self.dc.DrawRoundedRectangle(&shape, &brush, thick, None) };
+        Ok(())
+    }
+
+    /// Draw at `x, y` and only inside a rounded box of this size there.
+    pub fn inside(&self, [x, y, w, h, r]: [f32; 5], f: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.placed(x, y, 1.0, || unsafe {
+            let shape = self
+                .dc
+                .GetFactory()?
+                .CreateRoundedRectangleGeometry(&rounded(0.0, 0.0, w, h, r))?;
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h },
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.PushLayer(&layer, None);
+            let done = f();
+            self.dc.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(layer.geometricMask));
+            done
+        })
+    }
+
+    /// Part of a drawing as a thin square-ended line.
+    pub fn outline(&self, d: &str, x: f32, y: f32, k: f32, thick: f32, rgb: u32) -> Result<()> {
+        let (shape, brush) = (self.geometry(d)?, self.brush(rgb)?);
+        self.placed(x, y, k, || {
+            unsafe { self.dc.DrawGeometry(&shape, &brush, thick, None) };
+            Ok(())
+        })
+    }
+
     /// Album art at the left end, or a plain tile without any.
-    fn cover(&self, art: Option<&Art>, size: f32) -> Result<()> {
+    pub fn cover(&self, art: Option<&Art>, size: f32) -> Result<()> {
         let to = D2D_RECT_F { left: 0.0, top: 0.0, right: size, bottom: size };
         let Some(art) = art else {
-            unsafe { self.dc.FillRectangle(&to, &self.brush(HOVER)?) };
+            unsafe { self.dc.FillRectangle(&to, &self.brush(self.look.hover)?) };
             return Ok(());
         };
         let look = D2D1_BITMAP_PROPERTIES1 {
@@ -429,6 +546,11 @@ impl Canvas<'_> {
         }
         Ok(())
     }
+}
+
+fn rounded(l: f32, t: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
+    let rect = D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h };
+    D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }
 }
 
 fn percent(v: Option<u32>) -> String {

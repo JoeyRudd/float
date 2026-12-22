@@ -5,14 +5,18 @@
 //! shapes on screen, so Windows itself sends every other click to the app behind.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::*;
@@ -23,16 +27,20 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
+use crate::art::Art;
 use crate::audio::{Audio, Change};
 use crate::draw::{Fonts, Pointer};
-use crate::layout::{self, Button, EDGE, Hit, View, WIN_H, WIN_W, contents, shapes};
+use crate::layout::{self, Button, CATCH, EDGE, Hit, Rect, View, WIN_H, WIN_W, shapes};
 use crate::load::Reader;
 use crate::media::{Ask, Media};
-use crate::model::{Event, Model, Song};
+use crate::model::{Event, Model, Song, name_of};
 use crate::render::{Renderer, Scene};
+use crate::settings::{Bubble, Key, OpenOn, Settings, Shortcut};
+use crate::{drop, prefs};
 
 pub const HOST_CLASS: PCWSTR = w!("FloatHost");
 pub const INPUT_CLASS: PCWSTR = w!("FloatInput");
+pub const SETTINGS_CLASS: PCWSTR = prefs::CLASS;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CHECK_GAME: u32 = WM_APP + 2;
@@ -40,16 +48,25 @@ const WM_APPBAR: u32 = WM_APP + 3;
 const WM_MEDIA: u32 = WM_APP + 4;
 const WM_AUDIO: u32 = WM_APP + 5;
 const WM_LOAD: u32 = WM_APP + 6;
+const WM_DRAG_OUT: u32 = WM_APP + 7;
 
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
+/// Only held for a moment, to see if a new shortcut is free.
+const HOTKEY_TRY: i32 = 3;
+/// Scan code of the key left of 1.
+const BACKQUOTE: u32 = 0x29;
 
 /// Tray menu commands. Also what the probe sends to put Float in a known state.
 pub const CMD_MUSIC: usize = 101;
 pub const CMD_TIMER: usize = 102;
+pub const CMD_PAUSE: usize = 103;
 pub const CMD_MIC: usize = 104;
-pub const CMD_FILE: usize = 105;
+pub const CMD_LET_GO: usize = 105;
+pub const CMD_SETTINGS: usize = 106;
 pub const CMD_QUIT: usize = 199;
+/// Plus a number of minutes: start a timer that long.
+const CMD_MINUTES: usize = 1000;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -57,7 +74,10 @@ enum Timer {
     Hover = 1,
     Leave,
     Event,
-    Drop,
+    /// The countdown reached zero.
+    End,
+    /// Showing off a changed setting.
+    Peek,
     Quiet,
     Shift,
     Tick,
@@ -70,8 +90,11 @@ enum Timer {
 const HOVER_MS: u32 = 140;
 const LEAVE_MS: u32 = 260;
 const EVENT_MS: u32 = 1600;
-const FILE_MS: u32 = 3200;
-const DROP_MS: u32 = 1500;
+/// "Time's up" can be missed, so it stays longer than other messages.
+const DONE_MS: u32 = 10_000;
+const PEEK_MS: u32 = 1800;
+/// How far a file has to be pulled before it counts as a drag, not a click.
+const PULL: f64 = 4.0;
 const QUIET_MS: u32 = 5000;
 /// The prototype shifts every 6 s so it can be seen. A minute is plenty for OLED.
 const SHIFT_MS: u32 = 60_000;
@@ -85,7 +108,7 @@ const SHIFTS: [(i32, i32); 6] = [(0, 0), (1, 0), (2, 1), (1, 2), (0, 1), (-1, 0)
 struct App {
     host: HWND,
     input: HWND,
-    fonts: Fonts,
+    fonts: Rc<Fonts>,
     render: Option<Renderer>,
     model: Model,
     media: Media,
@@ -99,8 +122,16 @@ struct App {
     inside: bool,
     over: Option<layout::Button>,
     press: Option<Hit>,
+    /// Where the button went down.
+    press_at: (f64, f64),
+    /// Pointer is over the held file, which is there to be grabbed, not to open the notch.
+    on_file: bool,
+    /// The held files are being dragged out right now.
+    dragging: bool,
     shown: bool,
     esc: bool,
+    /// The settings window is waiting for a new shortcut, so keep off the keyboard.
+    recording: bool,
     ticking: bool,
     shift: usize,
     hotkey_ok: bool,
@@ -128,7 +159,8 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // COM, plus what dragging files needs.
+        OleInitialize(None)?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         for class in [HOST_CLASS, INPUT_CLASS] {
             RegisterClassW(&WNDCLASSW {
@@ -160,17 +192,12 @@ pub fn run() -> Result<()> {
         SetLayeredWindowAttributes(host, COLORREF(0), 255, LWA_ALPHA)?;
         let input = make(INPUT_CLASS, WINDOW_EX_STYLE(0))?;
 
-        // The key left of 1, whatever the keyboard layout calls it.
-        let key = MapVirtualKeyW(0x29, MAPVK_VSC_TO_VK);
-        let hotkey_ok =
-            RegisterHotKey(Some(host), HOTKEY_TOGGLE, MOD_ALT | MOD_NOREPEAT, key).is_ok();
-
         let app = App {
             host,
             input,
-            fonts: Fonts::new()?,
+            fonts: Rc::new(Fonts::new()?),
             render: None,
-            model: Model::default(),
+            model: Model { settings: Settings::load(), ..Model::default() },
             media: Media::start(post(host, WM_MEDIA)),
             audio: Audio::new(host.0 as isize, audio_changed).ok(),
             load: None,
@@ -180,22 +207,29 @@ pub fn run() -> Result<()> {
             inside: false,
             over: None,
             press: None,
+            press_at: (0.0, 0.0),
+            on_file: false,
+            dragging: false,
             shown: false,
             esc: false,
+            recording: false,
             ticking: false,
             shift: 0,
-            hotkey_ok,
+            hotkey_ok: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
-            a.add_tray();
+            a.use_shortcut();
+            a.show_tray(NIM_ADD);
             a.read_audio();
             a.rebuild()?;
             a.touch();
             Ok::<_, windows::core::Error>(())
         })
         .expect("app was just stored")?;
+        // Everything else still works if Windows won't let files be dropped.
+        let _ = drop::accept(input);
 
         // Out of context: Windows posts these to us, nothing is loaded into other apps.
         let hook = SetWinEventHook(
@@ -217,6 +251,7 @@ pub fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
 
+        prefs::close();
         let _ = UnhookWinEvent(hook);
         SHAppBarMessage(ABM_REMOVE, &mut bar);
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray(host));
@@ -336,7 +371,7 @@ impl App {
 
     /// Start again for the current monitor, scale and graphics device.
     fn rebuild(&mut self) -> Result<()> {
-        self.scale = monitor().1;
+        self.scale = monitor().1 * self.model.settings.size.zoom();
         let mut on = BOOL(1);
         let _ = unsafe {
             SystemParametersInfoW(
@@ -355,7 +390,14 @@ impl App {
         } else {
             D3D_DRIVER_TYPE_WARP
         };
-        self.render = Some(Renderer::new(self.host, self.scale, self.animate, first)?);
+        // Already on screen: stay put instead of sliding in again.
+        let rest = if self.shown {
+            self.model.plan().shapes()
+        } else {
+            shapes(View::Hide, Default::default())
+        };
+        let theme = self.model.settings.theme;
+        self.render = Some(Renderer::new(self.host, self.scale, self.animate, first, rest, theme)?);
         self.place();
         self.draw(false)
     }
@@ -375,10 +417,10 @@ impl App {
 
     fn draw(&mut self, tick: bool) -> Result<()> {
         let Some(render) = &mut self.render else { return Ok(()) };
-        let (view, timer) = (self.model.view(), self.model.side_timer());
+        let plan = self.model.plan();
         let scene = Scene {
-            rects: shapes(view, timer),
-            contents: contents(view, timer),
+            rects: plan.shapes(),
+            contents: plan.contents(),
             model: &self.model,
             pointer: Pointer { over: self.over, down: self.press.is_some() },
             tick,
@@ -404,9 +446,11 @@ impl App {
                     let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                 }
             }
-            self.after(Timer::Shift, SHIFT_MS);
+            if self.model.settings.shift {
+                self.after(Timer::Shift, SHIFT_MS);
+            }
         }
-        self.follow(view);
+        self.follow();
         // The graphics device can disappear, for example after a driver update.
         if self.draw(tick).is_err() {
             let _ = self.rebuild();
@@ -420,23 +464,24 @@ impl App {
             self.ticking = ticks;
             if ticks { self.after(Timer::Tick, 1000) } else { self.cancel(Timer::Tick) }
         }
-        self.set_esc(self.model.open);
+        self.set_esc(self.model.open && !self.recording);
     }
 
     /// Read the clock and PC load, but only while they are on screen.
-    fn follow(&mut self, view: View) {
-        if !matches!(view, View::Full | View::Clock | View::Load) {
+    fn follow(&mut self) {
+        if !self.model.shows_load() {
             self.load = None;
-            self.cancel(Timer::Clock);
-            return;
-        }
-        if self.load.is_none() {
+        } else if self.load.is_none() {
             self.load = Some(Reader::start(post(self.host, WM_LOAD)));
         }
-        let (time, date, left) = local_time();
-        self.model.time = time;
-        self.model.date = date;
-        self.after(Timer::Clock, left);
+        if self.model.shows_time() {
+            let (time, date, left) = local_time();
+            self.model.time = time;
+            self.model.date = date;
+            self.after(Timer::Clock, left);
+        } else {
+            self.cancel(Timer::Clock);
+        }
     }
 
     /// Something happened: undim, and dim again if nothing else does.
@@ -466,14 +511,18 @@ impl App {
         let px = |v: f64| (v * k).round() as i32;
         unsafe {
             let all = CreateRectRgn(0, 0, 0, 0);
-            if view == View::Hide {
+            let whole = |r: Rect| {
+                let _ = SetRectRgn(all, px(r.l), px(r.t), px(r.l + r.w), px(r.t + r.h));
+            };
+            if self.model.incoming.is_some() {
+                whole(CATCH);
+            } else if view == View::Hide {
                 if !self.model.game {
-                    let r = EDGE;
-                    let _ = SetRectRgn(all, px(r.l), px(r.t), px(r.l + r.w), px(r.t + r.h));
+                    whole(EDGE);
                 }
             } else {
-                let timer = self.model.side_timer();
-                for (r, c) in shapes(view, timer).iter().zip(contents(view, timer)) {
+                let plan = self.model.plan();
+                for (r, c) in plan.shapes().iter().zip(plan.contents()) {
                     if c.is_none() {
                         continue;
                     }
@@ -528,19 +577,69 @@ impl App {
 
     fn set_open(&mut self, open: bool) {
         self.cancel(Timer::Hover);
+        self.cancel(Timer::Peek);
         self.model.open = open;
         self.over = None;
         self.touch();
     }
 
+    /// Open for a moment to show what a setting changed.
+    fn peek(&mut self) {
+        self.model.event = None;
+        self.set_open(true);
+        self.after(Timer::Peek, PEEK_MS);
+    }
+
+    fn apply(&mut self, new: Settings, show: bool) {
+        let old = std::mem::replace(&mut self.model.settings, new);
+        let new = &self.model.settings;
+        // Without a place to save, the choice still holds until Float quits.
+        let _ = new.save();
+        let (shortcut, size) = (new.shortcut != old.shortcut, new.size != old.size);
+        if new.shift != old.shift {
+            if new.shift && self.shown {
+                self.after(Timer::Shift, SHIFT_MS);
+            } else {
+                self.cancel(Timer::Shift);
+                self.shift = 0;
+                self.place();
+            }
+        }
+        if shortcut {
+            self.use_shortcut();
+            self.show_tray(NIM_MODIFY);
+        }
+        if size {
+            let _ = self.rebuild();
+        }
+        if show {
+            self.peek()
+        } else {
+            self.touch()
+        }
+        prefs::refresh();
+    }
+
+    fn use_shortcut(&mut self) {
+        self.hotkey_ok = register(self.host, HOTKEY_TOGGLE, &self.model.settings.shortcut);
+    }
+
+    fn may_hover(&self) -> bool {
+        self.model.settings.open_on == OpenOn::Hover
+            && !self.model.game
+            && !self.model.open
+            && self.model.event.is_none()
+    }
+
     fn enter(&mut self) {
         self.inside = true;
+        self.on_file = false;
         if self.model.game {
             return;
         }
         self.cancel(Timer::Leave);
         self.cancel(Timer::Event);
-        if self.model.event.is_none() && !self.model.open {
+        if self.may_hover() {
             self.after(Timer::Hover, HOVER_MS);
         }
     }
@@ -560,10 +659,14 @@ impl App {
         self.after(Timer::Leave, LEAVE_MS);
     }
 
-    fn hit(&self, at: LPARAM) -> (Option<Hit>, f64) {
-        let x = (at.0 & 0xffff) as u16 as i16 as f64 / self.scale;
-        let y = ((at.0 >> 16) & 0xffff) as u16 as i16 as f64 / self.scale;
-        (layout::hit(self.model.view(), self.model.side_timer(), self.model.length(), x, y), x)
+    fn spot(&self, at: LPARAM) -> (f64, f64) {
+        let part = |shift: u32| (at.0 >> shift & 0xffff) as u16 as i16 as f64 / self.scale;
+        (part(0), part(16))
+    }
+
+    fn hit(&self, at: LPARAM) -> Option<Hit> {
+        let (x, y) = self.spot(at);
+        self.model.plan().hit(x, y)
     }
 
     fn mouse_move(&mut self, at: LPARAM) {
@@ -577,8 +680,8 @@ impl App {
             let _ = unsafe { TrackMouseEvent(&mut t) };
             self.enter();
         }
-        let (hit, x) = self.hit(at);
-        let main = shapes(self.model.view(), self.model.side_timer())[0].l;
+        let (hit, (x, y)) = (self.hit(at), self.spot(at));
+        let main = self.model.plan().shapes()[0].l;
         match self.press {
             Some(Hit::Seek(_)) => {
                 let bar = layout::seek_bar(self.model.length());
@@ -587,7 +690,24 @@ impl App {
             Some(Hit::Volume(_)) => {
                 return self.act(Hit::Volume(layout::along(layout::VOLUME, x - main)));
             }
+            Some(Hit::File) if !self.model.held.is_empty() => {
+                if (x - self.press_at.0).hypot(y - self.press_at.1) > PULL {
+                    self.press = None;
+                    // Dragging runs its own message loop, so start it from outside.
+                    post(self.host, WM_DRAG_OUT)();
+                }
+                return;
+            }
             _ => {}
+        }
+        let on_file = hit == Some(Hit::File);
+        if on_file != self.on_file {
+            self.on_file = on_file;
+            if on_file {
+                self.cancel(Timer::Hover);
+            } else if self.may_hover() {
+                self.after(Timer::Hover, HOVER_MS);
+            }
         }
         let over = match hit {
             Some(Hit::Button(b)) => Some(b),
@@ -600,7 +720,8 @@ impl App {
     }
 
     fn mouse_down(&mut self, at: LPARAM) {
-        self.press = self.hit(at).0;
+        self.press = self.hit(at);
+        self.press_at = self.spot(at);
         unsafe { SetCapture(self.input) };
         match self.press {
             Some(h @ Hit::Seek(_)) => self.slide(h),
@@ -616,7 +737,7 @@ impl App {
             // Only ask once, on letting go. Some music apps stutter otherwise.
             self.media.ask(Ask::Seek(self.model.song.as_ref().map_or(0.0, |s| s.at.0)));
             self.refresh();
-        } else if !matches!(pressed, Hit::Volume(_)) && self.hit(at).0 == Some(pressed) {
+        } else if !matches!(pressed, Hit::Volume(_)) && self.hit(at) == Some(pressed) {
             self.act(pressed);
         } else {
             self.refresh();
@@ -645,11 +766,24 @@ impl App {
                 self.touch();
             }
             Hit::Volume(to) => self.set_volume((to * 100.0).round() as i32),
+            Hit::Bubble(Bubble::Timer) => {
+                let now = self.now();
+                self.model.tap_timer(now);
+                self.timer_changed();
+            }
+            Hit::Bubble(Bubble::Mic) => {
+                self.toggle_mic();
+                self.touch();
+            }
+            Hit::Bubble(_) => {}
+            // Shows which file it is.
+            Hit::File => self.flash(Event::File, EVENT_MS),
+            Hit::Done => {
+                self.model.event = None;
+                self.touch();
+            }
             Hit::Mic => {
-                if let Some(a) = &self.audio {
-                    a.toggle_mic();
-                }
-                self.read_audio();
+                self.toggle_mic();
                 self.flash(Event::Mic, EVENT_MS);
             }
             Hit::Output => {
@@ -662,6 +796,49 @@ impl App {
                 }
                 self.flash(Event::Volume, EVENT_MS);
             }
+        }
+    }
+
+    fn toggle_mic(&mut self) {
+        if let Some(a) = &self.audio {
+            a.toggle_mic();
+        }
+        self.read_audio();
+    }
+
+    /// Ask Windows for one wake-up when the timer ends, however long that is.
+    fn timer_changed(&mut self) {
+        match self.model.timer {
+            Some(t) if t.running() => {
+                self.after(Timer::End, (t.left(self.now()) * 1000.0) as u32 + 20)
+            }
+            _ => self.cancel(Timer::End),
+        }
+        self.touch();
+    }
+
+    fn start_timer(&mut self, minutes: u32) {
+        if minutes != self.model.settings.minutes {
+            self.model.settings.minutes = minutes;
+            let _ = self.model.settings.save();
+        }
+        let now = self.now();
+        self.model.start_timer(now);
+        self.timer_changed();
+    }
+
+    fn scroll(&mut self, up: bool, at: LPARAM) {
+        let mut p = POINT { x: at.0 as i16 as i32, y: (at.0 >> 16) as i16 as i32 };
+        let _ = unsafe { ScreenToClient(self.input, &mut p) };
+        let (x, y) = (p.x as f64 / self.scale, p.y as f64 / self.scale);
+        if self.model.plan().hit(x, y) == Some(Hit::Bubble(Bubble::Timer)) {
+            let now = self.now();
+            self.model.nudge_timer(up, now);
+            let _ = self.model.settings.save();
+            self.timer_changed();
+        } else {
+            let to = self.model.levels.volume.unwrap_or(0) + if up { 2 } else { -2 };
+            self.set_volume(to);
         }
     }
 
@@ -724,22 +901,31 @@ impl App {
         let changed = key(&new) != key(&self.model.song);
         self.model.song = new;
         // Apps report their position often. That alone shouldn't wake a dimmed notch.
-        if changed { self.touch() } else { self.refresh() }
+        if changed {
+            self.touch();
+            prefs::refresh();
+        } else {
+            self.refresh()
+        }
     }
+
     fn command(&mut self, id: usize) {
         match id {
             CMD_MUSIC => self.act(Hit::Button(Button::Toggle)),
             CMD_TIMER => {
-                let now = self.now();
-                self.model.toggle_timer(now);
+                if self.model.timer.take().is_some() {
+                    self.timer_changed();
+                } else {
+                    self.start_timer(self.model.settings.minutes);
+                }
+            }
+            CMD_PAUSE => self.act(Hit::Bubble(Bubble::Timer)),
+            CMD_MIC => self.act(Hit::Mic),
+            CMD_LET_GO => {
+                self.model.held.clear();
                 self.touch();
             }
-            CMD_MIC => self.act(Hit::Mic),
-            CMD_FILE => {
-                self.model.dropped = false;
-                self.after(Timer::Drop, DROP_MS);
-                self.flash(Event::File, FILE_MS);
-            }
+            m if m > CMD_MINUTES => self.start_timer((m - CMD_MINUTES) as u32),
             CMD_QUIT => unsafe { PostQuitMessage(0) },
             _ => {}
         }
@@ -759,15 +945,28 @@ impl App {
             }
         } else if is(Timer::Event) {
             self.model.event = None;
-            self.model.dropped = false;
             self.touch();
-        } else if is(Timer::Drop) {
-            if self.model.event == Some(Event::File) {
-                self.model.dropped = true;
-                self.refresh();
+        } else if is(Timer::End) {
+            let now = self.now();
+            if self.model.timer.is_some_and(|t| t.left(now) <= 0.0) {
+                self.model.timer = None;
+                // The sound also plays in a game, where nothing may show.
+                let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
+                self.touch();
+                self.flash(Event::Done, DONE_MS);
+            } else {
+                self.timer_changed();
+            }
+        } else if is(Timer::Peek) {
+            if !self.inside {
+                self.set_open(false);
             }
         } else if is(Timer::Quiet) {
-            if !self.model.open && self.model.event.is_none() && self.model.view() != View::Hide {
+            if self.model.settings.dim
+                && !self.model.open
+                && self.model.event.is_none()
+                && self.model.view() != View::Hide
+            {
                 self.model.quiet = true;
                 self.refresh();
             }
@@ -799,28 +998,178 @@ impl App {
         }
     }
 
-    fn add_tray(&self) {
+    fn show_tray(&self, how: NOTIFY_ICON_MESSAGE) {
         let mut t = tray(self.host);
         t.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         t.uCallbackMessage = WM_TRAY;
         t.hIcon = pill_icon().unwrap_or_default();
         let tip = if self.hotkey_ok {
-            "Float"
+            "Float".into()
         } else {
-            "Float: another app is using the Alt + ` shortcut"
+            let keys = self.model.settings.shortcut.name();
+            format!("Float: another app is using the {keys} shortcut")
         };
         for (to, from) in t.szTip.iter_mut().zip(tip.encode_utf16()) {
             *to = from;
         }
         unsafe {
-            let _ = Shell_NotifyIconW(NIM_ADD, &t);
+            let _ = Shell_NotifyIconW(how, &t);
             let _ = DestroyIcon(t.hIcon);
         }
     }
 }
 
+/// What the settings window needs to draw itself.
+pub(crate) struct Preview {
+    pub fonts: Rc<Fonts>,
+    pub settings: Settings,
+    pub art: Option<Arc<Art>>,
+    pub accent: u32,
+}
+
+pub(crate) fn preview() -> Option<Preview> {
+    with(|a| Preview {
+        fonts: a.fonts.clone(),
+        settings: a.model.settings.clone(),
+        art: a.model.song.as_ref().and_then(|s| s.art.clone()),
+        accent: a.model.accent(),
+    })
+}
+
+/// Change settings, use them at once and save them. `show` opens the notch briefly.
+pub(crate) fn change(show: bool, f: impl FnOnce(&mut Settings)) {
+    with(|a| {
+        let mut new = a.model.settings.clone();
+        f(&mut new);
+        a.apply(new, show);
+    });
+}
+
+/// Give up the shortcut for a while, so its keys reach the settings window.
+pub(crate) fn pause_shortcut(on: bool) {
+    with(|a| {
+        a.recording = on;
+        a.set_esc(a.model.open && !on);
+        if on {
+            let _ = unsafe { UnregisterHotKey(Some(a.host), HOTKEY_TOGGLE) };
+        } else {
+            a.use_shortcut();
+        }
+    });
+}
+
+/// False when another app has already claimed these keys.
+pub(crate) fn shortcut_is_free(s: &Shortcut) -> bool {
+    with(|a| {
+        let free = register(a.host, HOTKEY_TRY, s);
+        let _ = unsafe { UnregisterHotKey(Some(a.host), HOTKEY_TRY) };
+        free
+    })
+    .unwrap_or(false)
+}
+
+fn register(host: HWND, id: i32, s: &Shortcut) -> bool {
+    let mut mods = MOD_NOREPEAT;
+    for (on, m) in [(s.ctrl, MOD_CONTROL), (s.alt, MOD_ALT), (s.shift, MOD_SHIFT)] {
+        if on {
+            mods |= m;
+        }
+    }
+    let key = match s.key {
+        Key::Backquote => unsafe { MapVirtualKeyW(BACKQUOTE, MAPVK_VSC_TO_VK) },
+        Key::Char(c) => c as u32,
+        Key::F(n) => VK_F1.0 as u32 + n as u32 - 1,
+        Key::Insert => VK_INSERT.0 as u32,
+        Key::Home => VK_HOME.0 as u32,
+        Key::End => VK_END.0 as u32,
+        Key::PageUp => VK_PRIOR.0 as u32,
+        Key::PageDown => VK_NEXT.0 as u32,
+    };
+    unsafe {
+        let _ = UnregisterHotKey(Some(host), id);
+        RegisterHotKey(Some(host), id, mods, key).is_ok()
+    }
+}
+
+/// Which of the keys a shortcut may use this is.
+pub(crate) fn key_of(vk: VIRTUAL_KEY, scan: u32) -> Option<Key> {
+    Some(match vk {
+        _ if scan == BACKQUOTE => Key::Backquote,
+        VIRTUAL_KEY(c @ (0x30..=0x39 | 0x41..=0x5a)) => Key::Char(c as u8),
+        VIRTUAL_KEY(f @ 0x70..=0x87) => Key::F((f - 0x6f) as u8),
+        VK_INSERT => Key::Insert,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        _ => return None,
+    })
+}
+
+/// Files are being dragged over the notch. Returns whether it wants them.
+pub(crate) fn drag_enter(files: &[PathBuf]) -> bool {
+    with(|a| {
+        if a.dragging || a.model.game {
+            return false;
+        }
+        for t in [Timer::Hover, Timer::Leave, Timer::Event, Timer::Peek] {
+            a.cancel(t);
+        }
+        a.model.incoming = Some(name_of(files));
+        a.model.event = Some(Event::File);
+        a.touch();
+        true
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn drag_leave() {
+    with(|a| {
+        a.model.incoming = None;
+        a.model.event = None;
+        a.set_open(false);
+    });
+}
+
+pub(crate) fn drag_drop(files: Vec<PathBuf>) {
+    with(|a| {
+        a.model.incoming = None;
+        a.model.open = false;
+        a.model.hold(files);
+        // Something else, such as a volume change, may have shown meanwhile.
+        a.model.event = Some(Event::File);
+        a.after(Timer::Event, EVENT_MS);
+        a.touch();
+    });
+}
+
+/// Hand the held files to whatever they are dropped on, and let go of them.
+fn drag_out(input: HWND) {
+    let files = with(|a| {
+        // Moved or deleted since.
+        a.model.held.retain(|f| f.exists());
+        a.dragging = !a.model.held.is_empty();
+        a.model.held.clone()
+    });
+    let Some(files) = files else { return };
+    let _ = unsafe { ReleaseCapture() };
+    let taken = !files.is_empty() && drop::drag_out(input, &files).unwrap_or(false);
+    with(|a| {
+        a.dragging = false;
+        if taken {
+            a.model.held.clear();
+        }
+        if a.model.held.is_empty() && a.model.event == Some(Event::File) {
+            a.model.event = None;
+        }
+        // Windows doesn't say where the pointer went during a drag.
+        a.leave();
+        a.touch();
+    });
+}
+
 /// A white pill on a clear background.
-fn pill_icon() -> Result<HICON> {
+pub(crate) fn pill_icon() -> Result<HICON> {
     const N: usize = 32;
     let mut px = [0u8; N * N * 4];
     for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -832,23 +1181,56 @@ fn pill_icon() -> Result<HICON> {
     unsafe { CreateIcon(None, N as i32, N as i32, 1, 32, mask.as_ptr(), px.as_ptr()) }
 }
 
+fn command(id: usize) {
+    if id == CMD_SETTINGS {
+        // Making a window calls back into the app, so don't hold it.
+        let _ = prefs::open();
+    } else {
+        with(|a| a.command(id));
+    }
+}
+
 /// Runs its own message loop, so it must not hold the app while open.
 fn tray_menu(host: HWND) -> Result<usize> {
-    let Some((song, playing, timer)) =
-        with(|a| (a.model.song.is_some(), a.model.playing(), a.model.side_timer()))
-    else {
+    let Some((song, playing, muted, timer, minutes, held)) = with(|a| {
+        let m = &a.model;
+        let held = (!m.held.is_empty()).then(|| name_of(&m.held));
+        let (muted, timer) = (m.levels.mic_muted, m.timer.map(|t| t.running()));
+        (m.song.is_some(), m.playing(), muted, timer, m.settings.minutes, held)
+    }) else {
         return Ok(0);
     };
     unsafe {
         let menu = CreatePopupMenu()?;
-        let ticked = |on| if on { MF_CHECKED } else { MF_STRING };
-        let play = if playing { w!("Pause") } else { w!("Play") };
-        AppendMenuW(menu, if song { MF_STRING } else { MF_GRAYED }, CMD_MUSIC, play)?;
-        AppendMenuW(menu, MF_STRING, CMD_MIC, w!("Mute or unmute mic"))?;
+        let usable = |on| if on { MF_STRING } else { MF_GRAYED };
+        AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Placeholders"))?;
-        AppendMenuW(menu, ticked(timer), CMD_TIMER, w!("Timer running"))?;
-        AppendMenuW(menu, MF_STRING, CMD_FILE, w!("Drag a file in"))?;
+        let play = if playing { w!("Pause music") } else { w!("Play music") };
+        AppendMenuW(menu, usable(song), CMD_MUSIC, play)?;
+        let mic = if muted == Some(true) { w!("Unmute mic") } else { w!("Mute mic") };
+        AppendMenuW(menu, usable(muted.is_some()), CMD_MIC, mic)?;
+        if let Some(running) = timer {
+            let pause = if running { w!("Pause timer") } else { w!("Resume timer") };
+            AppendMenuW(menu, MF_STRING, CMD_PAUSE, pause)?;
+            AppendMenuW(menu, MF_STRING, CMD_TIMER, w!("Stop timer"))?;
+        } else {
+            let lengths = CreatePopupMenu()?;
+            let mut all = vec![1, 3, 5, 10, 15, 25, 45, 60, minutes];
+            all.sort();
+            all.dedup();
+            for m in all {
+                let name = HSTRING::from(format!("{m} min"));
+                let mark = if m == minutes { MF_CHECKED } else { MF_STRING };
+                AppendMenuW(lengths, mark, CMD_MINUTES + m as usize, &name)?;
+            }
+            // The menu it hangs from destroys it.
+            AppendMenuW(menu, MF_POPUP, lengths.0 as usize, w!("Start timer"))?;
+        }
+        if let Some(name) = held {
+            // A single & would underline the next letter.
+            let name = HSTRING::from(format!("Let go of {}", name.replace('&', "&&")));
+            AppendMenuW(menu, MF_STRING, CMD_LET_GO, &name)?;
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Float"))?;
         let mut at = POINT::default();
@@ -874,13 +1256,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             Some(())
         }
         WM_CAPTURECHANGED => with(|a| a.press = None),
-        WM_MOUSEWHEEL => with(|a| {
-            let up = (wp.0 >> 16) as u16 as i16 > 0;
-            let to = a.model.levels.volume.unwrap_or(0) + if up { 2 } else { -2 };
-            a.set_volume(to);
-        }),
+        WM_MOUSEWHEEL => with(|a| a.scroll((wp.0 >> 16) as u16 as i16 > 0, lp)),
         WM_TIMER => with(|a| a.timer(wp.0)),
         WM_HOTKEY => with(|a| match wp.0 as i32 {
+            HOTKEY_TOGGLE if a.model.game && !a.model.settings.games => {}
             HOTKEY_TOGGLE => {
                 a.model.event = None;
                 a.set_open(!a.model.open);
@@ -890,12 +1269,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 a.set_open(false);
             }
         }),
-        WM_COMMAND => with(|a| a.command(wp.0 & 0xffff)),
+        WM_COMMAND => {
+            command(wp.0 & 0xffff);
+            Some(())
+        }
+        WM_DRAG_OUT => {
+            if let Some(input) = with(|a| a.input) {
+                drag_out(input);
+            }
+            Some(())
+        }
         WM_TRAY => {
             if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP)
                 && let Ok(id) = tray_menu(hwnd)
             {
-                with(|a| a.command(id));
+                command(id);
             }
             Some(())
         }
@@ -922,7 +1310,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let restarted = with(|a| {
                 let yes = msg == a.taskbar_created;
                 if yes {
-                    a.add_tray();
+                    a.show_tray(NIM_ADD);
                 }
                 yes
             });
