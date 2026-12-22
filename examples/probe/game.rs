@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::OpenGL::*;
-use windows::core::Result;
+use windows::core::{Interface, Result};
 
 pub enum Game {
     DirectX(IDXGISwapChain, ID3D11DeviceContext, ID3D11RenderTargetView),
@@ -50,6 +50,68 @@ impl Game {
             device.unwrap().CreateRenderTargetView(&back, None, Some(&mut view))?;
             Ok(Self::DirectX(chain, context.unwrap(), view.unwrap()))
         }
+    }
+
+    /// Like `directx`, but shows frames the way newer borderless games do, which lets
+    /// Windows send them straight to the screen.
+    pub fn flip(hwnd: HWND) -> Result<Self> {
+        unsafe {
+            let (mut device, mut context) = (None, None);
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+            let device = device.unwrap();
+            let factory: IDXGIFactory2 = device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+            let how = DXGI_SWAP_CHAIN_DESC1 {
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 3,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
+                ..Default::default()
+            };
+            let chain = factory.CreateSwapChainForHwnd(&device, hwnd, &how, None, None)?;
+            let back: ID3D11Texture2D = chain.GetBuffer(0)?;
+            let mut view = None;
+            device.CreateRenderTargetView(&back, None, Some(&mut view))?;
+            Ok(Self::DirectX(chain.cast()?, context.unwrap(), view.unwrap()))
+        }
+    }
+
+    /// How Windows brought the frames to the screen while playing: mixed with the rest of
+    /// the desktop, on a layer of their own, neither, or failed. Then how many had no answer.
+    pub fn paths(&self, fps: f64, secs: f64) -> [u32; 5] {
+        let Self::DirectX(chain, context, view) = self else { return [0; 5] };
+        let media: IDXGISwapChainMedia = chain.cast().unwrap();
+        let (start, mut n, mut seen) = (Instant::now(), 0u32, [0; 5]);
+        while start.elapsed().as_secs_f64() < secs {
+            unsafe {
+                context.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
+                context.ClearRenderTargetView(view, &[(n % 60) as f32 / 240.0, 0.1, 0.2, 1.0]);
+                chain.Present(0, DXGI_PRESENT_ALLOW_TEARING).unwrap();
+                let mut about = DXGI_FRAME_STATISTICS_MEDIA::default();
+                let at = match media.GetFrameStatisticsMedia(&mut about) {
+                    Ok(()) => about.CompositionMode.0.clamp(0, 3) as usize,
+                    Err(_) => 4,
+                };
+                seen[at] += 1;
+            }
+            n += 1;
+            while start.elapsed() < Duration::from_secs_f64(n as f64 / fps) {
+                super::pump();
+                std::thread::sleep(Duration::from_micros(500));
+            }
+        }
+        seen
     }
 
     pub fn opengl(hwnd: HWND) -> Result<Self> {

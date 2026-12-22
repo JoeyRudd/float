@@ -6,6 +6,7 @@
 //!     cargo run --release --example probe -- settings  # the settings window
 //!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
 //!     cargo run --release --example probe -- fps       # the FPS counter, about 50 s
+//!     cargo run --release --example probe -- direct    # how game frames reach the screen, about 40 s
 //!     cargo run --release --example probe -- measure   # RAM and CPU, about 70 s
 //!     cargo run --release --example probe -- shots DIR # one .bmp per state
 //!
@@ -880,6 +881,50 @@ fn fps(dir: Option<&String>) -> bool {
     r.0
 }
 
+/// Whether Windows can still send a borderless game's frames straight to the screen with
+/// Float around. Variable refresh rate works best that way.
+fn direct() -> bool {
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    println!(
+        "{:<28} {:>8} {:>10} {:>5} {:>7} {:>10}",
+        "", "composed", "own layer", "none", "failed", "no answer"
+    );
+    let states: [(&str, Option<bool>, bool); 4] = [
+        ("without Float", None, false),
+        ("Float, nothing showing", Some(false), false),
+        ("notch open", Some(false), true),
+        ("FPS counter", Some(true), false),
+    ];
+    let mut r = Report(true);
+    for (name, float, open) in states {
+        let f = float.map(|fps| Float::with(&Settings { fps, ..Settings::default() }));
+        let hwnd = backdrop(0, 0, width, height, false);
+        let game = game::Game::flip(hwnd).expect("a DirectX 11 game");
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                real_click();
+            }
+        }
+        wait(300);
+        let focus = unsafe { GetForegroundWindow() } == hwnd;
+        if let (Some(f), true) = (&f, open) {
+            f.hotkey(OPEN_OR_CLOSE);
+        }
+        // Also gives the counter time to appear.
+        game.paths(144.0, 3.5);
+        let [a, b, c, d, e] = game.paths(144.0, 5.0);
+        println!("{name:<28} {a:>8} {b:>10} {c:>5} {d:>7} {e:>10}");
+        r.line(focus, "game has focus", String::new());
+        r.line(counter().is_some() == (float == Some(true)), "counter as expected", String::new());
+        drop(game);
+        let _ = unsafe { DestroyWindow(hwnd) };
+        drop(f);
+        wait(500);
+    }
+    r.0
+}
+
 /// Seconds of CPU time and cycles so far, and MB of RAM now.
 fn usage(handle: HANDLE) -> (f64, u64, f64) {
     unsafe {
@@ -1064,12 +1109,13 @@ fn main() {
         Some("settings") => settings(),
         Some("files") => files(args.get(2)),
         Some("fps") => fps(args.get(2)),
+        Some("direct") => direct(),
         Some("fps-shots") => fps_shots(args.get(2).map_or("shots", |s| s)),
         Some("measure") => measure(),
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
             println!(
-                "use: probe check | live | settings | files | fps | measure | shots DIR | fps-shots DIR"
+                "use: probe check | live | settings | files | fps | direct | measure | shots DIR | fps-shots DIR"
             );
             false
         }
