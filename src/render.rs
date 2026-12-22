@@ -12,9 +12,10 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
 
+use crate::art::PLAIN;
 use crate::draw::{Canvas, Fonts, NOTCH, Pointer, color};
 use crate::layout::{Content, Rect, View, WIN_H, WIN_W, shapes};
-use crate::model::{Model, SONGS};
+use crate::model::Model;
 use crate::motion::{EASE, MOVE, Segment, Track, bar_cycle};
 
 const FADE_OUT: f64 = 0.08;
@@ -62,6 +63,8 @@ pub struct Scene<'a> {
     pub contents: [Option<Content>; 3],
     pub model: &'a Model,
     pub pointer: Pointer,
+    /// Only a second has passed, so only redraw what counts time.
+    pub tick: bool,
 }
 
 impl Renderer {
@@ -101,7 +104,7 @@ impl Renderer {
         }
     }
 
-    /// Move to a scene. Unchanged contents are redrawn if they can change.
+    /// Move to a scene and redraw what it shows.
     pub fn show(&mut self, scene: &Scene, fonts: &Fonts, now: f64) -> Result<()> {
         let time = |t: f64| if self.animate { t } else { 0.0 };
         let (d, scale) = (&self.device, self.scale);
@@ -124,15 +127,20 @@ impl Renderer {
                 s.swap(d, scene.contents[i], scale, now, time(FADE_OUT), time(FADE_IN))?;
             }
             if let Some(l) = &mut s.layer
-                && (had != Some(l.content) || changes(l.content))
+                && (had != Some(l.content) || !scene.tick || counts(l.content))
             {
                 l.paint(d, scene, fonts, scale, now)?;
             }
             if let Some(l) = &mut s.layer
                 && l.content == Content::Play
             {
-                let moving = self.animate && scene.model.music && !scene.model.quiet;
-                l.set_bars(d, SONGS[scene.model.song].accent, scale, moving)?;
+                let moving = self.animate && scene.model.playing() && !scene.model.quiet;
+                l.set_bars(
+                    d,
+                    scene.model.song.as_ref().map_or(PLAIN, |s| s.accent()),
+                    scale,
+                    moving,
+                )?;
             }
         }
         unsafe { self.device.Commit() }
@@ -149,9 +157,8 @@ impl Renderer {
     }
 }
 
-/// Contents that never change once drawn, in this build's placeholders.
-fn changes(c: Content) -> bool {
-    !matches!(c, Content::Clock | Content::Load | Content::BubbleClock | Content::BubbleLoad)
+fn counts(c: Content) -> bool {
+    matches!(c, Content::Full | Content::Timer | Content::SideTimer)
 }
 
 fn edges(r: Rect, k: f64) -> [f64; 5] {

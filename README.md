@@ -9,8 +9,12 @@ source of truth for how Float looks and moves.
 
 ## Status
 
-Build step 1 of 4: the window, shapes, motion, hover, click-through gaps and game
-shortcut. Everything the notch shows is still placeholder content.
+Build steps 1 and 2 of 4: the window, motion and game shortcut, with live music, volume,
+mic, PC load and clock. The timer and file drop are still placeholders, and there is no
+settings window yet.
+
+Music comes from the Windows media controls, so it works with any app that reports to
+them, such as Spotify or a browser tab.
 
 ## Build
 
@@ -33,26 +37,28 @@ somewhere shorter or set `CARGO_TARGET_DIR`.
 cargo test
 cargo build --release
 cargo run --release --example probe -- check
+cargo run --release --example probe -- live
 cargo run --release --example probe -- measure
 ```
 
 `probe` runs the real app on your PC. `check` moves the pointer and covers the screen
-for a few seconds. `measure` reports RAM and CPU.
+for a few seconds. `live` plays a silent stand-in song, nudges the volume and mutes the
+mic, then puts them back. `measure` reports RAM and CPU.
 
 ## Measurements
 
-Step 1 build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
+Step 2 build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
 one 9 second sample. RAM is the private working set, the figure Task Manager shows.
 
 | State | RAM | CPU, share of one core |
 |---|---|---|
-| Hidden | 4.6 MB | 0.000% |
-| Playing, dimmed | 4.1 MB | 0.000% |
-| Playing, timer counting | 4.1 MB | under 0.2% |
-| Open, playing | 4.6 MB | 0.17% |
+| Hidden, after being open | 13.5 MB | 0.000% |
+| Playing, dimmed | 8.7 MB | 0.000% |
+| Playing, timer counting | 9.3 MB | 0.17% |
+| Open, playing | 13.8 MB | 0.17% |
 
 Float draws with the Windows software driver (WARP) because the graphics card driver
-took RAM to 19 to 23 MB. Set `FLOAT_GPU=1` to compare. Work done by the Windows
+added 15 to 19 MB in step 1. Set `FLOAT_GPU=1` to compare. Work done by the Windows
 compositor (`dwm.exe`) is not counted here.
 
 ## Workflow

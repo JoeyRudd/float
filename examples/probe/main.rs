@@ -2,10 +2,13 @@
 //!
 //!     cargo build --release
 //!     cargo run --release --example probe -- check     # motion, clicks, game shortcut
+//!     cargo run --release --example probe -- live      # music, volume and mic
 //!     cargo run --release --example probe -- measure   # RAM and CPU, about 50 s
 //!     cargo run --release --example probe -- shots DIR # one .bmp per state
 //!
 //! `check` moves the pointer and shows a fullscreen window for a few seconds.
+
+mod music;
 
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -15,8 +18,14 @@ use std::time::{Duration, Instant};
 use float::app::*;
 use float::layout::{Rect, View, WIN_H, WIN_W, shapes};
 use float::motion::MOVE;
+use music::{Music, SONGS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
@@ -33,6 +42,7 @@ const CLOSE: usize = 2;
 static CLICKS: AtomicU32 = AtomicU32::new(0);
 
 struct Float {
+    music: Music,
     child: Child,
     host: HWND,
     input: HWND,
@@ -72,6 +82,12 @@ fn pump() {
 
 impl Float {
     fn start() -> Self {
+        let music = Music::start().expect("stand-in music app");
+        wait(500);
+        assert!(
+            music::is_current(),
+            "Something else is playing. Pause it first, so the probe doesn't press its buttons."
+        );
         assert!(
             unsafe { FindWindowW(HOST_CLASS, None) }.is_err(),
             "Float is already running. Quit it from the tray first."
@@ -90,7 +106,7 @@ impl Float {
                     GetWindowRect(host, &mut r).unwrap();
                     let k = GetDpiForWindow(host) as f64 / 96.0;
                     wait(700);
-                    return Self { child, host, input, x: r.left, y: r.top, k };
+                    return Self { music, child, host, input, x: r.left, y: r.top, k };
                 }
             }
         }
@@ -105,6 +121,12 @@ impl Float {
 
     fn hotkey(&self, id: usize) {
         let _ = unsafe { PostMessageW(Some(self.host), WM_HOTKEY, WPARAM(id), LPARAM(0)) };
+    }
+
+    fn wheel(&self, up: bool) {
+        let turn = if up { 120u16 } else { -120i16 as u16 } as usize;
+        let _ =
+            unsafe { PostMessageW(Some(self.input), WM_MOUSEWHEEL, WPARAM(turn << 16), LPARAM(0)) };
     }
 
     /// Click at a point in the notch window without moving the real pointer.
@@ -357,10 +379,108 @@ fn check() -> bool {
     r.0
 }
 
-fn measure() -> bool {
-    let started = Instant::now();
+/// The level control of the default speakers or microphone.
+fn level(flow: EDataFlow, role: ERole) -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let all: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        all.GetDefaultAudioEndpoint(flow, role).ok()?.Activate(CLSCTX_ALL, None).ok()
+    }
+}
+
+/// Real readings and controls, against a stand-in music app. Anything it changes on
+/// this PC is put back straight away.
+fn live() -> bool {
+    let mut r = Report(true);
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    wait(200);
     let f = Float::start();
-    println!("started in {} ms (includes 700 ms settling)", started.elapsed().as_millis());
+    let o = shapes(View::Full, false)[0];
+    let pixel = |x: f64, y: f64| {
+        let p = f.screen(o.l + x, o.t + y);
+        capture(p.x, p.y, 1, 1)[0]
+    };
+    let near =
+        |a: u32, b: u32| [0, 8, 16].iter().all(|s| (a >> s & 255).abs_diff(b >> s & 255) < 6);
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(700);
+    let (cover, bar) = (pixel(56.0, 20.0), pixel(176.0, 88.0));
+    let want = SONGS[0].2;
+    r.line(near(cover, want), "shows the song's cover", format!("{cover:06x}, sent {want:06x}"));
+    r.line(near(bar, want), "takes the accent from the cover", format!("{bar:06x}"));
+
+    // Posted clicks have no pointer behind them, so the notch closes after each one.
+    let press = |x: f64, y: f64| {
+        if !open_now(&f) {
+            f.hotkey(OPEN_OR_CLOSE);
+            wait(600);
+        }
+        f.click(o.l + x, o.t + y);
+        wait(250);
+    };
+    press(293.0, 88.0);
+    let sought = f.music.state.lock().unwrap().sought;
+    let half = SONGS[0].3 as f64 / 2.0;
+    let ok = sought.is_some_and(|s| (s - half).abs() < 2.0);
+    r.line(ok, "seek reaches the music app", format!("{sought:?} s, wanted {half}"));
+    press(442.0, 32.0);
+    r.line(f.music.state.lock().unwrap().song == 1, "next reaches the music app", String::new());
+    wait(700);
+    if !open_now(&f) {
+        f.hotkey(OPEN_OR_CLOSE);
+        wait(600);
+    }
+    let cover = pixel(56.0, 20.0);
+    r.line(near(cover, SONGS[1].2), "then shows the new cover", format!("{cover:06x}"));
+    press(398.0, 32.0);
+    r.line(f.music.state.lock().unwrap().paused, "pause reaches the music app", String::new());
+    f.hotkey(CLOSE);
+    wait(1600);
+    let visible = || unsafe { IsWindowVisible(f.host) }.as_bool();
+    r.line(!visible(), "hides once nothing plays", String::new());
+
+    if let Some(v) = level(eRender, eConsole) {
+        unsafe {
+            let before = v.GetMasterVolumeLevelScalar().unwrap();
+            let muted = v.GetMute().unwrap().as_bool();
+            let nudge = if before > 0.5 { before - 0.03 } else { before + 0.03 };
+            v.SetMasterVolumeLevelScalar(nudge, std::ptr::null()).unwrap();
+            wait(500);
+            r.line(muted || visible(), "shows a volume change made elsewhere", String::new());
+            f.wheel(before <= 0.5);
+            wait(300);
+            let now = v.GetMasterVolumeLevelScalar().unwrap();
+            let moved = (now - nudge).abs();
+            v.SetMasterVolumeLevelScalar(before, std::ptr::null()).unwrap();
+            v.SetMute(muted, std::ptr::null()).unwrap();
+            let ok = muted || (0.01..0.035).contains(&moved);
+            r.line(ok, "scrolling changes the volume", format!("by {:.1}%", moved * 100.0));
+        }
+    } else {
+        println!("skip no speakers");
+    }
+    match level(eCapture, eCommunications) {
+        // Never unmute a mic that someone has muted.
+        Some(m) if !unsafe { m.GetMute().unwrap() }.as_bool() => unsafe {
+            f.command(CMD_MIC);
+            wait(300);
+            let muted = m.GetMute().unwrap().as_bool();
+            f.command(CMD_MIC);
+            wait(300);
+            let back = !m.GetMute().unwrap().as_bool();
+            let _ = m.SetMute(false, std::ptr::null());
+            r.line(muted && back, "mutes and unmutes the real mic", String::new());
+        },
+        Some(_) => println!("skip the mic is muted, so it was left alone"),
+        None => println!("skip no microphone"),
+    }
+    let _ = unsafe { DestroyWindow(back) };
+    r.0
+}
+
+fn measure() -> bool {
+    let f = Float::start();
     let handle = unsafe {
         OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, f.child.id()).unwrap()
     };
@@ -412,7 +532,7 @@ fn measure() -> bool {
     f.hotkey(OPEN_OR_CLOSE);
     wait(1000);
     sample("open, playing", true);
-    f.command(CMD_MUSIC);
+    f.music.pause(true);
     f.hotkey(CLOSE);
     wait(1500);
     sample("hidden", false);
@@ -459,12 +579,11 @@ fn shots(dir: &str) -> bool {
     f.click(next.l + 440.0, 40.0);
     wait(300);
     save("3-open-next");
-    f.command(CMD_VOLUME);
+    f.wheel(true);
     wait(700);
     save("4-volume");
-    f.command(CMD_MIC);
-    wait(700);
-    save("5-mic");
+    f.wheel(false);
+    wait(100);
     f.command(CMD_FILE);
     wait(700);
     save("6-file");
@@ -472,7 +591,7 @@ fn shots(dir: &str) -> bool {
     save("7-file-kept");
     wait(1700);
     f.hotkey(CLOSE);
-    f.command(CMD_MUSIC);
+    f.music.pause(true);
     wait(700);
     save("8-timer");
     wait(6500);
@@ -481,14 +600,16 @@ fn shots(dir: &str) -> bool {
 }
 
 fn main() {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap() };
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap() };
     let args: Vec<String> = std::env::args().collect();
     let ok = match args.get(1).map(String::as_str) {
         Some("check") => check(),
+        Some("live") => live(),
         Some("measure") => measure(),
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
-            println!("use: probe check | measure | shots DIR");
+            println!("use: probe check | live | measure | shots DIR");
             false
         }
     };
