@@ -19,6 +19,7 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 DisableReadyPage=yes
 WizardStyle=modern
+WizardSizePercent=100
 SetupIconFile=..\assets\float.ico
 UninstallDisplayIcon={app}\float.exe
 Compression=lzma2/max
@@ -109,6 +110,12 @@ begin
   WizardForm.FinishedLabel.Width := WizardForm.FinishedHeadingLabel.Width;
   WizardForm.RunList.Left := ScaleX(40);
   WizardForm.RunList.Width := WizardForm.FinishedHeadingLabel.Width;
+end;
+
+procedure CurPageChanged(Page: Integer);
+begin
+  if Page = wpSelectTasks then
+    WizardForm.NextButton.Caption := SetupMessage(msgButtonInstall);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

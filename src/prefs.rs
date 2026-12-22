@@ -374,7 +374,7 @@ impl Prefs {
         // The app icon, as in `design/icon.svg`.
         d.c.fill(24.0, 12.0, 16.0, 16.0, 3.5, 0x131312)?;
         d.c.fill(26.0, 17.5, 12.0, 5.0, 2.5, 0xe6e5e2)?;
-        d.c.inside([26.0, 17.5, 12.0, 5.0, 2.5], || d.c.fill(26.0, 17.5, 4.5, 5.0, 0.0, 0xd9764f))?;
+        d.c.inside([26.0, 17.5, 12.0, 5.0, 2.5], || d.c.fill(0.0, 0.0, 4.5, 5.0, 0.0, 0xd9764f))?;
         d.c.text(&[span("Float", 13.0, 500, d.look.muted)], At::Left(48.0), 20.0)?;
         // Windows greys out this button on windows that can't be made bigger.
         let glyphs = [

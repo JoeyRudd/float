@@ -83,19 +83,19 @@ rate. `measure` reports RAM and CPU. Your own settings are left alone.
 
 ## Measurements
 
-Step 3 build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
+Launcher build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
 one 9 second sample. RAM is the private working set, the figure Task Manager shows.
 Windows counts CPU time in steps of about 0.17% here, so small figures are rough.
 
 | State | RAM | CPU, share of one core |
 |---|---|---|
-| Playing, dimmed | 8.8 MB | 0.000% |
-| Playing, timer counting | 9.2 MB | 0.000% |
-| Open, playing | 14.0 MB | 0.35% |
-| Hidden, after being open | 14.0 MB | 0.000% |
-| Settings window open | 22.2 MB | 0.000% |
-| Hidden, after closing settings | 14.8 MB | 0.17% |
-| Counting frames in a 144 FPS game | 10.4 MB | 0.17% |
+| Playing, dimmed | 9.4 MB | 0.000% |
+| Playing, timer counting | 9.7 MB | 0.000% |
+| Open, playing | 14.1 MB | 0.17% |
+| Hidden, after being open | 14.2 MB | 0.000% |
+| Window open | 22.8 MB | 0.000% |
+| Hidden, after sending the window to the tray | 15.2 MB | 0.000% |
+| Counting frames in a 144 FPS game (step 3 build) | 10.4 MB | 0.17% |
 
 Float draws with the Windows software driver (WARP) because the graphics card driver
 added 15 to 19 MB in step 1. Set `FLOAT_GPU=1` to compare. Work done by the Windows
