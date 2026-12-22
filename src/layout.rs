@@ -141,7 +141,19 @@ pub const BUTTONS: [(Button, Rect); 3] = [
     (Button::Toggle, local(376.0, 10.0, 44.0, 44.0)),
     (Button::Next, local(420.0, 10.0, 44.0, 44.0)),
 ];
-pub const SEEK: Rect = local(170.0, 76.0, 246.0, 24.0);
+/// Room for each time label, which grows with the length of the song.
+pub fn time_width(length: f64) -> f64 {
+    match length {
+        l if l >= 3600.0 => 50.0,
+        l if l >= 600.0 => 36.0,
+        _ => 28.0,
+    }
+}
+
+pub fn seek_bar(length: f64) -> Rect {
+    let side = time_width(length) + 10.0;
+    local(132.0 + side, 76.0, 322.0 - 2.0 * side, 24.0)
+}
 pub const VOLUME: Rect = local(42.0, 0.0, 154.0, 36.0);
 
 pub fn along(bar: Rect, x: f64) -> f64 {
@@ -149,7 +161,7 @@ pub fn along(bar: Rect, x: f64) -> f64 {
 }
 
 /// Which control is at a point in window coordinates.
-pub fn hit(view: View, side_timer: bool, x: f64, y: f64) -> Option<Hit> {
+pub fn hit(view: View, side_timer: bool, length: f64, x: f64, y: f64) -> Option<Hit> {
     let s = shapes(view, side_timer);
     if view == View::Hide {
         return EDGE.contains(x, y).then_some(Hit::Open);
@@ -161,7 +173,10 @@ pub fn hit(view: View, side_timer: bool, x: f64, y: f64) -> Option<Hit> {
                 .iter()
                 .find(|(_, r)| r.contains(x, y))
                 .map(|(b, _)| Hit::Button(*b))
-                .or_else(|| SEEK.contains(x, y).then(|| Hit::Seek(along(SEEK, x)))),
+                .or_else(|| {
+                    let bar = seek_bar(length);
+                    (length > 0.0 && bar.contains(x, y)).then(|| Hit::Seek(along(bar, x)))
+                }),
             View::Volume => VOLUME.contains(x, y).then(|| Hit::Volume(along(VOLUME, x))),
             View::Mic => Some(Hit::Mic),
             View::File => None,
@@ -216,21 +231,23 @@ mod tests {
     #[test]
     fn gaps_hit_nothing() {
         // Between the open notch and its bubbles, and between the bubbles.
-        assert_eq!(hit(View::Full, false, 490.0, 60.0), None);
-        assert_eq!(hit(View::Full, false, 560.0, 64.0), None);
+        assert_eq!(hit(View::Full, false, 221.0, 490.0, 60.0), None);
+        assert_eq!(hit(View::Full, false, 221.0, 560.0, 64.0), None);
         // Between the playing pill and the timer.
-        assert_eq!(hit(View::Play, true, 396.0, 26.0), None);
+        assert_eq!(hit(View::Play, true, 221.0, 396.0, 26.0), None);
     }
 
     #[test]
     fn controls_are_where_they_are_drawn() {
         let o = shapes(View::Full, false)[0];
-        let h = |x, y| hit(View::Full, false, o.l + x, o.t + y);
+        let h = |x, y| hit(View::Full, false, 221.0, o.l + x, o.t + y);
         assert_eq!(h(398.0, 32.0), Some(Hit::Button(Button::Toggle)));
         assert_eq!(h(293.0, 88.0), Some(Hit::Seek(0.5)));
         assert_eq!(h(50.0, 50.0), None);
-        assert_eq!(hit(View::Play, false, 320.0, 20.0), Some(Hit::Open));
-        assert_eq!(hit(View::Hide, false, 320.0, 2.0), Some(Hit::Open));
-        assert_eq!(hit(View::Hide, false, 320.0, 20.0), None);
+        // No seeking when the length is unknown.
+        assert_eq!(hit(View::Full, false, 0.0, o.l + 293.0, o.t + 88.0), None);
+        assert_eq!(hit(View::Play, false, 221.0, 320.0, 20.0), Some(Hit::Open));
+        assert_eq!(hit(View::Hide, false, 221.0, 320.0, 2.0), Some(Hit::Open));
+        assert_eq!(hit(View::Hide, false, 221.0, 320.0, 20.0), None);
     }
 }

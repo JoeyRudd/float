@@ -8,9 +8,12 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -20,10 +23,12 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
-use crate::draw::Fonts;
-use crate::draw::Pointer;
-use crate::layout::{self, EDGE, Hit, View, WIN_H, WIN_W, contents, shapes};
-use crate::model::{Event, Model, TRACK_SECS};
+use crate::audio::{Audio, Change};
+use crate::draw::{Fonts, Pointer};
+use crate::layout::{self, Button, EDGE, Hit, View, WIN_H, WIN_W, contents, shapes};
+use crate::load::Reader;
+use crate::media::{Ask, Media};
+use crate::model::{Event, Model, Song};
 use crate::render::{Renderer, Scene};
 
 pub const HOST_CLASS: PCWSTR = w!("FloatHost");
@@ -32,6 +37,9 @@ pub const INPUT_CLASS: PCWSTR = w!("FloatInput");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CHECK_GAME: u32 = WM_APP + 2;
 const WM_APPBAR: u32 = WM_APP + 3;
+const WM_MEDIA: u32 = WM_APP + 4;
+const WM_AUDIO: u32 = WM_APP + 5;
+const WM_LOAD: u32 = WM_APP + 6;
 
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_ESC: i32 = 2;
@@ -39,7 +47,6 @@ const HOTKEY_ESC: i32 = 2;
 /// Tray menu commands. Also what the probe sends to put Float in a known state.
 pub const CMD_MUSIC: usize = 101;
 pub const CMD_TIMER: usize = 102;
-pub const CMD_VOLUME: usize = 103;
 pub const CMD_MIC: usize = 104;
 pub const CMD_FILE: usize = 105;
 pub const CMD_QUIT: usize = 199;
@@ -56,6 +63,8 @@ enum Timer {
     Tick,
     Settle,
     Game,
+    Rest,
+    Clock,
 }
 
 const HOVER_MS: u32 = 140;
@@ -69,6 +78,8 @@ const SHIFT_MS: u32 = 60_000;
 const SETTLE_MS: u32 = 500;
 /// Games often resize after they take focus, so look a second time.
 const GAME_MS: u32 = 1000;
+/// Music apps often stop for a moment between songs. Don't hide for that.
+const REST_MS: u32 = 700;
 const SHIFTS: [(i32, i32); 6] = [(0, 0), (1, 0), (2, 1), (1, 2), (0, 1), (-1, 0)];
 
 struct App {
@@ -77,6 +88,10 @@ struct App {
     fonts: Fonts,
     render: Option<Renderer>,
     model: Model,
+    media: Media,
+    audio: Option<Audio>,
+    /// Exists only while PC load is on screen.
+    load: Option<Reader>,
     born: Instant,
     scale: f64,
     animate: bool,
@@ -113,6 +128,7 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         for class in [HOST_CLASS, INPUT_CLASS] {
             RegisterClassW(&WNDCLASSW {
@@ -155,6 +171,9 @@ pub fn run() -> Result<()> {
             fonts: Fonts::new()?,
             render: None,
             model: Model::default(),
+            media: Media::start(post(host, WM_MEDIA)),
+            audio: Audio::new(host.0 as isize, audio_changed).ok(),
+            load: None,
             born: Instant::now(),
             scale: 1.0,
             animate: true,
@@ -171,6 +190,7 @@ pub fn run() -> Result<()> {
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
             a.add_tray();
+            a.read_audio();
             a.rebuild()?;
             a.touch();
             Ok::<_, windows::core::Error>(())
@@ -202,6 +222,20 @@ pub fn run() -> Result<()> {
         let _ = Shell_NotifyIconW(NIM_DELETE, &tray(host));
         APP.with(|a| a.borrow_mut().take());
         Ok(())
+    }
+}
+
+/// A way for other threads to tell the main one that something changed.
+fn post(host: HWND, msg: u32) -> impl Fn() + Send + 'static {
+    let host = host.0 as isize;
+    move || unsafe {
+        let _ = PostMessageW(Some(HWND(host as _)), msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn audio_changed(host: isize, what: Change) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(host as _)), WM_AUDIO, WPARAM(what as usize), LPARAM(0));
     }
 }
 
@@ -323,7 +357,7 @@ impl App {
         };
         self.render = Some(Renderer::new(self.host, self.scale, self.animate, first)?);
         self.place();
-        self.draw()
+        self.draw(false)
     }
 
     fn place(&self) {
@@ -339,7 +373,7 @@ impl App {
         }
     }
 
-    fn draw(&mut self) -> Result<()> {
+    fn draw(&mut self, tick: bool) -> Result<()> {
         let Some(render) = &mut self.render else { return Ok(()) };
         let (view, timer) = (self.model.view(), self.model.side_timer());
         let scene = Scene {
@@ -347,12 +381,17 @@ impl App {
             contents: contents(view, timer),
             model: &self.model,
             pointer: Pointer { over: self.over, down: self.press.is_some() },
+            tick,
         };
         render.show(&scene, &self.fonts, self.born.elapsed().as_secs_f64())
     }
 
     /// Bring everything on screen in line with the model.
     fn refresh(&mut self) {
+        self.update(false);
+    }
+
+    fn update(&mut self, tick: bool) {
         let view = self.model.view();
         let visible = view != View::Hide;
         self.set_region(view);
@@ -367,11 +406,14 @@ impl App {
             }
             self.after(Timer::Shift, SHIFT_MS);
         }
+        self.follow(view);
         // The graphics device can disappear, for example after a driver update.
-        if self.draw().is_err() {
+        if self.draw(tick).is_err() {
             let _ = self.rebuild();
         }
-        self.after(Timer::Settle, SETTLE_MS);
+        if !tick {
+            self.after(Timer::Settle, SETTLE_MS);
+        }
 
         let ticks = self.model.ticks();
         if ticks != self.ticking {
@@ -379,6 +421,22 @@ impl App {
             if ticks { self.after(Timer::Tick, 1000) } else { self.cancel(Timer::Tick) }
         }
         self.set_esc(self.model.open);
+    }
+
+    /// Read the clock and PC load, but only while they are on screen.
+    fn follow(&mut self, view: View) {
+        if !matches!(view, View::Full | View::Clock | View::Load) {
+            self.load = None;
+            self.cancel(Timer::Clock);
+            return;
+        }
+        if self.load.is_none() {
+            self.load = Some(Reader::start(post(self.host, WM_LOAD)));
+        }
+        let (time, date, left) = local_time();
+        self.model.time = time;
+        self.model.date = date;
+        self.after(Timer::Clock, left);
     }
 
     /// Something happened: undim, and dim again if nothing else does.
@@ -456,6 +514,9 @@ impl App {
     }
 
     fn flash(&mut self, event: Event, ms: u32) {
+        if !self.model.may_flash() {
+            return;
+        }
         self.model.event = Some(event);
         if self.inside {
             self.cancel(Timer::Event)
@@ -502,7 +563,7 @@ impl App {
     fn hit(&self, at: LPARAM) -> (Option<Hit>, f64) {
         let x = (at.0 & 0xffff) as u16 as i16 as f64 / self.scale;
         let y = ((at.0 >> 16) & 0xffff) as u16 as i16 as f64 / self.scale;
-        (layout::hit(self.model.view(), self.model.side_timer(), x, y), x)
+        (layout::hit(self.model.view(), self.model.side_timer(), self.model.length(), x, y), x)
     }
 
     fn mouse_move(&mut self, at: LPARAM) {
@@ -520,7 +581,8 @@ impl App {
         let main = shapes(self.model.view(), self.model.side_timer())[0].l;
         match self.press {
             Some(Hit::Seek(_)) => {
-                return self.act(Hit::Seek(layout::along(layout::SEEK, x - main)));
+                let bar = layout::seek_bar(self.model.length());
+                return self.slide(Hit::Seek(layout::along(bar, x - main)));
             }
             Some(Hit::Volume(_)) => {
                 return self.act(Hit::Volume(layout::along(layout::VOLUME, x - main)));
@@ -541,7 +603,8 @@ impl App {
         self.press = self.hit(at).0;
         unsafe { SetCapture(self.input) };
         match self.press {
-            Some(h @ (Hit::Seek(_) | Hit::Volume(_))) => self.act(h),
+            Some(h @ Hit::Seek(_)) => self.slide(h),
+            Some(h @ Hit::Volume(_)) => self.act(h),
             Some(_) => self.refresh(),
             None => {}
         }
@@ -549,56 +612,129 @@ impl App {
 
     fn mouse_up(&mut self, at: LPARAM) {
         let Some(pressed) = self.press.take() else { return };
-        let sliding = matches!(pressed, Hit::Seek(_) | Hit::Volume(_));
-        if !sliding && self.hit(at).0 == Some(pressed) {
+        if let Hit::Seek(_) = pressed {
+            // Only ask once, on letting go. Some music apps stutter otherwise.
+            self.media.ask(Ask::Seek(self.model.song.as_ref().map_or(0.0, |s| s.at.0)));
+            self.refresh();
+        } else if !matches!(pressed, Hit::Volume(_)) && self.hit(at).0 == Some(pressed) {
             self.act(pressed);
         } else {
             self.refresh();
         }
     }
 
-    fn act(&mut self, h: Hit) {
+    /// Follow the pointer along the seek bar.
+    fn slide(&mut self, h: Hit) {
         let now = self.now();
-        match h {
-            Hit::Open => return self.set_open(true),
-            Hit::Button(b) => self.model.press(b, now),
-            Hit::Seek(to) => self.model.seek(to * TRACK_SECS, now),
-            Hit::Volume(to) => {
-                self.model.volume = (to * 100.0).round() as i32;
-                return self.flash(Event::Volume, EVENT_MS);
-            }
-            Hit::Mic => {
-                self.model.muted = !self.model.muted;
-                return self.flash(Event::Mic, EVENT_MS);
-            }
-            Hit::Output => {
-                self.model.headphones = !self.model.headphones;
-                return self.flash(Event::Volume, EVENT_MS);
-            }
+        if let (Hit::Seek(to), Some(s)) = (h, &mut self.model.song) {
+            s.at = (to * s.length, now);
+            self.touch();
         }
-        self.touch();
     }
 
-    fn command(&mut self, id: usize) {
-        let now = self.now();
-        match id {
-            CMD_MUSIC => {
-                self.model.set_music(!self.model.music, now);
+    fn act(&mut self, h: Hit) {
+        match h {
+            Hit::Open => self.set_open(true),
+            Hit::Seek(_) => self.slide(h),
+            Hit::Button(b) => {
+                self.media.ask(match b {
+                    Button::Toggle => Ask::Toggle,
+                    Button::Next => Ask::Next,
+                    Button::Prev => Ask::Previous,
+                });
                 self.touch();
             }
+            Hit::Volume(to) => self.set_volume((to * 100.0).round() as i32),
+            Hit::Mic => {
+                if let Some(a) = &self.audio {
+                    a.toggle_mic();
+                }
+                self.read_audio();
+                self.flash(Event::Mic, EVENT_MS);
+            }
+            Hit::Output => {
+                // Windows reports the new device back, which updates the picture.
+                if self.model.levels.can_switch
+                    && let Some(a) = &self.audio
+                    && a.switch_output().is_err()
+                {
+                    self.model.levels.can_switch = false;
+                }
+                self.flash(Event::Volume, EVENT_MS);
+            }
+        }
+    }
+
+    fn set_volume(&mut self, to: i32) {
+        if let Some(a) = &self.audio {
+            a.set_volume(to.clamp(0, 100));
+        }
+        self.read_audio();
+        self.flash(Event::Volume, EVENT_MS);
+    }
+
+    fn read_audio(&mut self) {
+        self.model.levels = self.audio.as_ref().map(Audio::levels).unwrap_or_default();
+    }
+
+    /// Something outside Float changed a level or a device.
+    fn audio_changed(&mut self, what: usize) {
+        if what == Change::Devices as usize
+            && let Some(a) = &mut self.audio
+        {
+            a.reopen();
+        }
+        let before = self.model.levels;
+        self.read_audio();
+        let now = self.model.levels;
+        if what == Change::Output as usize && now.volume != before.volume {
+            self.flash(Event::Volume, EVENT_MS);
+        } else if what == Change::Mic as usize && now.mic_muted != before.mic_muted {
+            self.flash(Event::Mic, EVENT_MS);
+        } else if now != before {
+            self.refresh();
+        }
+    }
+
+    fn media_changed(&mut self) {
+        let still = self.media.latest().is_some_and(|p| p.playing);
+        if self.model.playing() && !still && !self.model.open {
+            self.after(Timer::Rest, REST_MS);
+        } else {
+            self.cancel(Timer::Rest);
+            self.take_song();
+        }
+    }
+
+    fn take_song(&mut self) {
+        // Don't move the bar away from someone who is dragging it.
+        if matches!(self.press, Some(Hit::Seek(_))) {
+            return;
+        }
+        let now = self.now();
+        let new = self.media.latest().map(|p| Song {
+            at: (p.at, now - p.taken.elapsed().as_secs_f64()),
+            title: p.title,
+            artist: p.artist,
+            playing: p.playing,
+            length: p.length,
+            art: p.art,
+        });
+        let key = |s: &Option<Song>| s.as_ref().map(|s| (s.title.clone(), s.playing));
+        let changed = key(&new) != key(&self.model.song);
+        self.model.song = new;
+        // Apps report their position often. That alone shouldn't wake a dimmed notch.
+        if changed { self.touch() } else { self.refresh() }
+    }
+    fn command(&mut self, id: usize) {
+        match id {
+            CMD_MUSIC => self.act(Hit::Button(Button::Toggle)),
             CMD_TIMER => {
+                let now = self.now();
                 self.model.toggle_timer(now);
                 self.touch();
             }
-            CMD_VOLUME => {
-                let to = if self.model.volume >= 90 { 40 } else { self.model.volume + 6 };
-                self.model.volume = to;
-                self.flash(Event::Volume, EVENT_MS);
-            }
-            CMD_MIC => {
-                self.model.muted = !self.model.muted;
-                self.flash(Event::Mic, EVENT_MS);
-            }
+            CMD_MIC => self.act(Hit::Mic),
             CMD_FILE => {
                 self.model.dropped = false;
                 self.after(Timer::Drop, DROP_MS);
@@ -639,6 +775,10 @@ impl App {
             self.shift = (self.shift + 1) % SHIFTS.len();
             self.place();
         } else if is(Timer::Tick) {
+            self.update(true);
+        } else if is(Timer::Rest) {
+            self.take_song();
+        } else if is(Timer::Clock) {
             self.refresh();
         } else if is(Timer::Settle) {
             self.settle();
@@ -694,17 +834,20 @@ fn pill_icon() -> Result<HICON> {
 
 /// Runs its own message loop, so it must not hold the app while open.
 fn tray_menu(host: HWND) -> Result<usize> {
-    let Some((music, timer)) = with(|a| (a.model.music, a.model.side_timer())) else {
+    let Some((song, playing, timer)) =
+        with(|a| (a.model.song.is_some(), a.model.playing(), a.model.side_timer()))
+    else {
         return Ok(0);
     };
     unsafe {
         let menu = CreatePopupMenu()?;
         let ticked = |on| if on { MF_CHECKED } else { MF_STRING };
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Placeholder content"))?;
-        AppendMenuW(menu, ticked(music), CMD_MUSIC, w!("Music playing"))?;
-        AppendMenuW(menu, ticked(timer), CMD_TIMER, w!("Timer running"))?;
-        AppendMenuW(menu, MF_STRING, CMD_VOLUME, w!("Change volume"))?;
+        let play = if playing { w!("Pause") } else { w!("Play") };
+        AppendMenuW(menu, if song { MF_STRING } else { MF_GRAYED }, CMD_MUSIC, play)?;
         AppendMenuW(menu, MF_STRING, CMD_MIC, w!("Mute or unmute mic"))?;
+        AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w!("Placeholders"))?;
+        AppendMenuW(menu, ticked(timer), CMD_TIMER, w!("Timer running"))?;
         AppendMenuW(menu, MF_STRING, CMD_FILE, w!("Drag a file in"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Float"))?;
@@ -733,8 +876,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CAPTURECHANGED => with(|a| a.press = None),
         WM_MOUSEWHEEL => with(|a| {
             let up = (wp.0 >> 16) as u16 as i16 > 0;
-            a.model.add_volume(if up { 2 } else { -2 });
-            a.flash(Event::Volume, EVENT_MS);
+            let to = a.model.levels.volume.unwrap_or(0) + if up { 2 } else { -2 };
+            a.set_volume(to);
         }),
         WM_TIMER => with(|a| a.timer(wp.0)),
         WM_HOTKEY => with(|a| match wp.0 as i32 {
@@ -756,6 +899,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             Some(())
         }
+        WM_MEDIA => with(|a| a.media_changed()),
+        WM_AUDIO => with(|a| a.audio_changed(wp.0)),
+        WM_LOAD => with(|a| {
+            if let Some(l) = &a.load {
+                a.model.load = l.latest();
+                a.refresh();
+            }
+        }),
         WM_CHECK_GAME => with(|a| a.check_game()),
         WM_APPBAR => {
             if wp.0 as u32 == ABN_FULLSCREENAPP {
@@ -781,6 +932,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match handled {
         Some(()) => LRESULT(0),
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// The time, the date, and how many ms are left of this minute.
+fn local_time() -> (String, String, u32) {
+    unsafe {
+        let t = GetLocalTime();
+        let mut half = 0u32;
+        let buffer = std::slice::from_raw_parts_mut((&raw mut half).cast::<u16>(), 2);
+        // The person's own 12 or 24 hour setting. There is no room for AM and PM.
+        GetLocaleInfoEx(None, LOCALE_ITIME | LOCALE_RETURN_NUMBER, Some(buffer));
+        let hour = if half == 1 { t.wHour } else { (t.wHour + 11) % 12 + 1 };
+        let mut day = [0u16; 32];
+        let n =
+            GetDateFormatEx(None, Default::default(), Some(&t), w!("ddd d"), Some(&mut day), None);
+        let day = String::from_utf16_lossy(&day[..(n.max(1) - 1) as usize]);
+        let left = 60_000 - (t.wSecond as u32 * 1000 + t.wMilliseconds as u32).min(59_000);
+        (format!("{hour}:{:02}", t.wMinute), day, left + 20)
     }
 }
 
