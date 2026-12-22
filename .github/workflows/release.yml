@@ -1,0 +1,31 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build Float and draft a release with the exe attached.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag matches Cargo.toml
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Draft the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item target/release/float.exe float.exe
+          "$((Get-FileHash float.exe -Algorithm SHA256).Hash.ToLower())  float.exe" | Out-File float.exe.sha256 -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME float.exe float.exe.sha256 --draft --generate-notes

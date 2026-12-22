@@ -1,0 +1,496 @@
+//! Runs the built app on this PC and checks it from the outside.
+//!
+//!     cargo build --release
+//!     cargo run --release --example probe -- check     # motion, clicks, game shortcut
+//!     cargo run --release --example probe -- measure   # RAM and CPU, about 50 s
+//!     cargo run --release --example probe -- shots DIR # one .bmp per state
+//!
+//! `check` moves the pointer and shows a fullscreen window for a few seconds.
+
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use float::app::*;
+use float::layout::{Rect, View, WIN_H, WIN_W, shapes};
+use float::motion::MOVE;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::*;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
+use windows::Win32::UI::HiDpi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::w;
+
+const BACK: u32 = 0x7d898b;
+/// Ids Float gives its two shortcuts.
+const OPEN_OR_CLOSE: usize = 1;
+const CLOSE: usize = 2;
+static CLICKS: AtomicU32 = AtomicU32::new(0);
+
+struct Float {
+    child: Child,
+    host: HWND,
+    input: HWND,
+    x: i32,
+    y: i32,
+    k: f64,
+}
+
+impl Drop for Float {
+    fn drop(&mut self) {
+        self.command(CMD_QUIT);
+        wait(300);
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Let time pass while this program's own windows stay responsive.
+fn wait(ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        pump();
+        sleep(Duration::from_millis(2));
+    }
+}
+
+fn pump() {
+    let mut m = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&m);
+        }
+    }
+}
+
+impl Float {
+    fn start() -> Self {
+        assert!(
+            unsafe { FindWindowW(HOST_CLASS, None) }.is_err(),
+            "Float is already running. Quit it from the tray first."
+        );
+        let exe = std::env::current_exe().unwrap();
+        let exe = exe.parent().unwrap().parent().unwrap().join("float.exe");
+        let mut child = Command::new(&exe).spawn().expect("build float.exe first");
+        for _ in 0..100 {
+            wait(50);
+            unsafe {
+                if let (Ok(host), Ok(input)) =
+                    (FindWindowW(HOST_CLASS, None), FindWindowW(INPUT_CLASS, None))
+                    && IsWindowVisible(host).as_bool()
+                {
+                    let mut r = RECT::default();
+                    GetWindowRect(host, &mut r).unwrap();
+                    let k = GetDpiForWindow(host) as f64 / 96.0;
+                    wait(700);
+                    return Self { child, host, input, x: r.left, y: r.top, k };
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("Float did not show a window");
+    }
+
+    fn command(&self, id: usize) {
+        let _ = unsafe { PostMessageW(Some(self.host), WM_COMMAND, WPARAM(id), LPARAM(0)) };
+    }
+
+    fn hotkey(&self, id: usize) {
+        let _ = unsafe { PostMessageW(Some(self.host), WM_HOTKEY, WPARAM(id), LPARAM(0)) };
+    }
+
+    /// Click at a point in the notch window without moving the real pointer.
+    fn click(&self, x: f64, y: f64) {
+        let at = LPARAM(((y * self.k) as isize) << 16 | (x * self.k) as isize);
+        unsafe {
+            let _ = PostMessageW(Some(self.input), WM_LBUTTONDOWN, WPARAM(1), at);
+            let _ = PostMessageW(Some(self.input), WM_LBUTTONUP, WPARAM(0), at);
+        }
+    }
+
+    fn screen(&self, x: f64, y: f64) -> POINT {
+        POINT { x: self.x + (x * self.k) as i32, y: self.y + (y * self.k) as i32 }
+    }
+
+    fn under(&self, x: f64, y: f64) -> HWND {
+        unsafe { WindowFromPoint(self.screen(x, y)) }
+    }
+}
+
+unsafe extern "system" fn back_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_LBUTTONDOWN {
+        CLICKS.fetch_add(1, SeqCst);
+    }
+    unsafe { DefWindowProcW(h, msg, wp, lp) }
+}
+
+/// A plain window: a stand-in for the app, or the game, behind the notch.
+fn backdrop(x: i32, y: i32, w: i32, h: i32, top: bool) -> HWND {
+    window(x, y, w, h, top, WS_POPUP)
+}
+
+fn window(x: i32, y: i32, w: i32, h: i32, top: bool, style: WINDOW_STYLE) -> HWND {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+        let bgr = (BACK & 0xff) << 16 | BACK & 0xff00 | BACK >> 16;
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(back_proc),
+            hInstance: instance,
+            hbrBackground: CreateSolidBrush(COLORREF(bgr)),
+            lpszClassName: w!("FloatProbe"),
+            ..Default::default()
+        });
+        let ex = if top { WS_EX_TOPMOST | WS_EX_TOOLWINDOW } else { WINDOW_EX_STYLE(0) };
+        let style = style | WS_VISIBLE;
+        let name = w!("FloatProbe");
+        CreateWindowExW(ex, name, name, style, x, y, w, h, None, None, Some(instance), None)
+            .unwrap()
+    }
+}
+
+/// Copy part of the screen as rows of 0x00RRGGBB, top row first.
+fn capture(x: i32, y: i32, w: i32, h: i32) -> Vec<u32> {
+    unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bmp.into());
+        BitBlt(dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY).unwrap();
+        SelectObject(dc, old);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u32; (w * h) as usize];
+        GetDIBits(dc, bmp, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut info, DIB_RGB_COLORS);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        px.iter().map(|p| p & 0xffffff).collect()
+    }
+}
+
+fn send(inputs: &[INPUT]) {
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+}
+
+fn key(scan: u16, up: bool) -> INPUT {
+    let flags = KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) };
+    let ki = KEYBDINPUT { wScan: scan, dwFlags: flags, ..Default::default() };
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }
+}
+
+fn real_click() {
+    let press = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
+    };
+    send(&[press(MOUSEEVENTF_LEFTDOWN), press(MOUSEEVENTF_LEFTUP)]);
+}
+
+fn point_at(p: POINT) {
+    let _ = unsafe { SetCursorPos(p.x, p.y) };
+}
+
+struct Report(bool);
+impl Report {
+    fn line(&mut self, ok: bool, what: &str, detail: String) {
+        println!(
+            "{} {what}{}{detail}",
+            if ok { "ok  " } else { "FAIL" },
+            if detail.is_empty() { "" } else { ": " }
+        );
+        self.0 &= ok;
+    }
+}
+
+fn open_now(f: &Float) -> bool {
+    f.under(100.0, 90.0) == f.input
+}
+
+fn check() -> bool {
+    let mut r = Report(true);
+    let mut pointer = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pointer) };
+    let before = unsafe { GetForegroundWindow() };
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    // Keep the real pointer away from the notch for the first part.
+    point_at(POINT { x: width / 2, y: height - 200 });
+    let back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    wait(200);
+    let f = Float::start();
+
+    // Motion: follow the left edge while it opens and compare it with the CSS curve.
+    let (from, to) = (shapes(View::Play, false)[0].l * f.k, shapes(View::Full, false)[0].l * f.k);
+    let row = (26.0 * f.k) as i32;
+    let mut seen = Vec::new();
+    f.hotkey(OPEN_OR_CLOSE);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(650) {
+        let a = start.elapsed().as_secs_f64();
+        let px = capture(f.x, f.y + row, (WIN_W * f.k) as i32 / 2, 1);
+        let b = start.elapsed().as_secs_f64();
+        let edge = px.iter().position(|p| p >> 16 != BACK >> 16 && *p != BACK);
+        seen.push(((a + b) / 2.0, edge.unwrap_or(0) as f64));
+    }
+    // The outline is one pixel outside the shape.
+    let expect = |t: f64| from + (to - from) * MOVE.value(t / 0.4) - 1.0;
+    let error = |t0: f64| {
+        let sum: f64 = seen.iter().map(|(t, x)| (x - expect(t - t0)).powi(2)).sum();
+        (sum / seen.len() as f64).sqrt()
+    };
+    let t0 = (0..150).map(|i| i as f64 / 1000.0).min_by(|a, b| error(*a).total_cmp(&error(*b)));
+    let e = error(t0.unwrap());
+    let peak = seen.iter().map(|s| s.1).fold(f64::MAX, f64::min);
+    let steps = seen.windows(2).filter(|w| w[0].1 != w[1].1).count();
+    r.line(
+        e < 4.0 && steps > 10,
+        "opening follows the prototype's curve",
+        format!(
+            "off by {e:.1} px on average over a {:.0} px move, {steps} positions seen, started after {:.0} ms, overshoot {:.1} px (design {:.1})",
+            from - to,
+            t0.unwrap() * 1000.0,
+            to - 1.0 - peak,
+            (from - to) * 0.0072
+        ),
+    );
+
+    // Gaps, asked of Windows itself.
+    r.line(open_now(&f), "open notch takes clicks", String::new());
+    let gaps = [(490.0, 60.0), (560.0, 64.0), (320.0, 126.0), (8.0, 60.0), (320.0, 3.0)];
+    let through = gaps.iter().filter(|(x, y)| f.under(*x, *y) == back).count();
+    r.line(
+        through == gaps.len(),
+        "gaps reach the window behind",
+        format!("{through} of {}", gaps.len()),
+    );
+    let clicks = CLICKS.load(SeqCst);
+    if f.under(490.0, 60.0) == back {
+        point_at(f.screen(490.0, 60.0));
+        wait(30);
+        real_click();
+        wait(100);
+    }
+    let got = CLICKS.load(SeqCst) - clicks;
+    r.line(got == 1, "a real click in the gap lands behind", format!("{got} click"));
+
+    // Hover. The pointer was in a gap, so the notch is still open: close it first.
+    point_at(f.screen(320.0, 60.0));
+    wait(100);
+    point_at(POINT { x: width / 2, y: height - 200 });
+    let gone = Instant::now();
+    while open_now(&f) && gone.elapsed().as_millis() < 1500 {
+        wait(2);
+    }
+    let ms = gone.elapsed().as_millis();
+    r.line(
+        (240..=400).contains(&ms),
+        "closes after the pointer leaves",
+        format!("{ms} ms, design 260"),
+    );
+    wait(600);
+    point_at(f.screen(320.0, 20.0));
+    let over = Instant::now();
+    while !open_now(&f) && over.elapsed().as_millis() < 1500 {
+        wait(2);
+    }
+    let ms = over.elapsed().as_millis();
+    r.line((130..=260).contains(&ms), "opens on hover", format!("{ms} ms, design 140"));
+    point_at(POINT { x: width / 2, y: height - 200 });
+    wait(900);
+    let _ = unsafe { DestroyWindow(back) };
+
+    // An ordinary window that happens to be slightly bigger than the screen.
+    let big = window(-8, 0, width + 16, height + 8, false, WS_OVERLAPPEDWINDOW);
+    let _ = unsafe { SetForegroundWindow(big) };
+    wait(1700);
+    let front = unsafe { GetForegroundWindow() } == big;
+    let kept = unsafe { IsWindowVisible(f.host) }.as_bool();
+    r.line(front && kept, "a screen-sized ordinary window is not a game", String::new());
+    let _ = unsafe { DestroyWindow(big) };
+
+    // A borderless fullscreen window, as a game would use.
+    let game = backdrop(0, 0, width, height, false);
+    unsafe {
+        let _ = SetForegroundWindow(game);
+    }
+    if unsafe { GetForegroundWindow() } != game && f.under(320.0, 400.0) == game {
+        real_click();
+    }
+    wait(1900);
+    let front = || unsafe { GetForegroundWindow() } == game;
+    r.line(front(), "stand-in game has focus", String::new());
+    if front() {
+        let hidden =
+            || !unsafe { IsWindowVisible(f.host) }.as_bool() && f.under(320.0, 3.0) == game;
+        r.line(hidden(), "nothing shows over the game", String::new());
+        send(&[key(0x38, false), key(0x29, false), key(0x29, true), key(0x38, true)]);
+        wait(700);
+        let r0 = shapes(View::Full, false)[0];
+        let p = f.screen(r0.l + 250.0, r0.t + 60.0);
+        let drawn = capture(p.x, p.y, 1, 1)[0] == 0;
+        r.line(open_now(&f) && drawn, "Alt + ` opens it over the game", String::new());
+        r.line(front(), "the game keeps focus", String::new());
+        send(&[key(0x01, false), key(0x01, true)]);
+        wait(1100);
+        r.line(hidden(), "Esc closes it", String::new());
+    }
+    let _ = unsafe { DestroyWindow(game) };
+    let _ = unsafe { SetForegroundWindow(before) };
+    point_at(pointer);
+    r.0
+}
+
+fn measure() -> bool {
+    let started = Instant::now();
+    let f = Float::start();
+    println!("started in {} ms (includes 700 ms settling)", started.elapsed().as_millis());
+    let handle = unsafe {
+        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, f.child.id()).unwrap()
+    };
+    let cpu = || unsafe {
+        let (mut a, mut b, mut k, mut u) = Default::default();
+        GetProcessTimes(handle, &mut a, &mut b, &mut k, &mut u).unwrap();
+        let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+        let mut cycles = 0;
+        QueryProcessCycleTime(handle, &mut cycles).unwrap();
+        ((t(k) + t(u)) as f64 / 1e7, cycles)
+    };
+    println!(
+        "{:<28}{:>14}{:>13}{:>13}{:>12}{:>14}",
+        "state", "Task Mgr RAM", "working set", "committed", "CPU, 1 core", "Mcycles/s"
+    );
+    let mut all_right = true;
+    let mut sample = |name: &str, visible: bool| {
+        let ((c0, y0), t) = (cpu(), Instant::now());
+        wait(4500);
+        let right = unsafe { IsWindowVisible(f.host) }.as_bool() == visible;
+        if !right {
+            println!(
+                "FAIL Float should be {} in the next line",
+                if visible { "visible" } else { "hidden" }
+            );
+        }
+        all_right &= right;
+        wait(4500);
+        let ((c1, y1), secs) = (cpu(), t.elapsed().as_secs_f64());
+        let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
+        let size = size_of_val(&m) as u32;
+        unsafe { GetProcessMemoryInfo(handle, (&raw mut m).cast(), size).unwrap() };
+        let mb = |b: usize| format!("{:.1} MB", b as f64 / 1048576.0);
+        println!(
+            "{name:<28}{:>14}{:>13}{:>13}{:>12}{:>14.2}",
+            mb(m.PrivateWorkingSetSize),
+            mb(m.WorkingSetSize),
+            mb(m.PrivateUsage),
+            format!("{:.3}%", (c1 - c0) / secs * 100.0),
+            (y1 - y0) as f64 / 1e6 / secs,
+        );
+    };
+    wait(5500);
+    sample("playing, dimmed", true);
+    f.command(CMD_TIMER);
+    wait(1000);
+    sample("playing, timer counting", true);
+    f.command(CMD_TIMER);
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(1000);
+    sample("open, playing", true);
+    f.command(CMD_MUSIC);
+    f.hotkey(CLOSE);
+    wait(1500);
+    sample("hidden", false);
+    all_right
+}
+
+fn shots(dir: &str) -> bool {
+    std::fs::create_dir_all(dir).unwrap();
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let _back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    wait(200);
+    let f = Float::start();
+    let save = |name: &str| {
+        let (w, h) = ((WIN_W * f.k) as i32, (WIN_H * f.k) as i32);
+        let px = capture(f.x, f.y, w, h);
+        let mut out = b"BM".to_vec();
+        for v in [
+            54 + px.len() as u32 * 4,
+            0,
+            54,
+            40,
+            w as u32,
+            -h as u32,
+            1 | 32 << 16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            out.extend(v.to_le_bytes());
+        }
+        px.iter().for_each(|p| out.extend(p.to_le_bytes()));
+        std::fs::write(format!("{dir}/{name}.bmp"), out).unwrap();
+    };
+    f.command(CMD_TIMER);
+    wait(700);
+    save("1-playing-timer");
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(700);
+    save("2-open");
+    let next: Rect = shapes(View::Full, false)[0];
+    f.click(next.l + 440.0, 40.0);
+    wait(300);
+    save("3-open-next");
+    f.command(CMD_VOLUME);
+    wait(700);
+    save("4-volume");
+    f.command(CMD_MIC);
+    wait(700);
+    save("5-mic");
+    f.command(CMD_FILE);
+    wait(700);
+    save("6-file");
+    wait(1300);
+    save("7-file-kept");
+    wait(1700);
+    f.hotkey(CLOSE);
+    f.command(CMD_MUSIC);
+    wait(700);
+    save("8-timer");
+    wait(6500);
+    save("9-timer-dimmed");
+    true
+}
+
+fn main() {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).unwrap() };
+    let args: Vec<String> = std::env::args().collect();
+    let ok = match args.get(1).map(String::as_str) {
+        Some("check") => check(),
+        Some("measure") => measure(),
+        Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
+        _ => {
+            println!("use: probe check | measure | shots DIR");
+            false
+        }
+    };
+    std::process::exit(!ok as i32);
+}
