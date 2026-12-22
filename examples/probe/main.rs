@@ -1,7 +1,7 @@
 //! Runs the built app on this PC and checks it from the outside.
 //!
 //!     cargo build --release
-//!     cargo run --release --example probe -- check     # motion, clicks, game shortcut
+//!     cargo run --release --example probe -- check     # motion, clicks, game shortcut, window and tray
 //!     cargo run --release --example probe -- live      # music, volume and mic
 //!     cargo run --release --example probe -- settings  # the settings window
 //!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
@@ -74,6 +74,16 @@ fn saved() -> Settings {
     Settings::from_text(&std::fs::read_to_string(settings_file()).unwrap_or_default())
 }
 
+fn start(args: &[&str]) -> Child {
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.parent().unwrap().parent().unwrap().join("float.exe");
+    Command::new(exe)
+        .args(args)
+        .env("FLOAT_SETTINGS", settings_file())
+        .spawn()
+        .expect("build float.exe first")
+}
+
 impl Drop for Float {
     fn drop(&mut self) {
         self.command(CMD_QUIT);
@@ -115,6 +125,10 @@ impl Float {
 
     /// Start with the settings the last run left behind.
     fn again() -> Self {
+        Self::launch(&[IN_TRAY])
+    }
+
+    fn launch(args: &[&str]) -> Self {
         let music = Music::start().expect("stand-in music app");
         wait(500);
         assert!(
@@ -125,12 +139,7 @@ impl Float {
             unsafe { FindWindowW(HOST_CLASS, None) }.is_err(),
             "Float is already running. Quit it from the tray first."
         );
-        let exe = std::env::current_exe().unwrap();
-        let exe = exe.parent().unwrap().parent().unwrap().join("float.exe");
-        let mut child = Command::new(&exe)
-            .env("FLOAT_SETTINGS", settings_file())
-            .spawn()
-            .expect("build float.exe first");
+        let mut child = start(args);
         for _ in 0..100 {
             wait(50);
             unsafe {
@@ -149,6 +158,10 @@ impl Float {
         let _ = child.kill();
         let _ = child.wait();
         panic!("Float did not show a window");
+    }
+
+    fn host_is_there(&self) -> bool {
+        unsafe { IsWindow(Some(self.host)) }.as_bool()
     }
 
     fn command(&self, id: usize) {
@@ -412,7 +425,45 @@ fn check() -> bool {
     let _ = unsafe { DestroyWindow(game) };
     let _ = unsafe { SetForegroundWindow(before) };
     point_at(pointer);
+    window_and_tray(f, &mut r);
     r.0
+}
+
+/// Opening Float as an app, and sending it back to the tray.
+fn window_and_tray(mut f: Float, r: &mut Report) {
+    let window = || unsafe { FindWindowW(SETTINGS_CLASS, None) }.ok();
+    let mut again = |args: &[&str]| {
+        let mut second = start(args);
+        wait(900);
+        let left = matches!(second.try_wait(), Ok(Some(s)) if s.success());
+        if !left {
+            let _ = second.kill();
+        }
+        left && matches!(f.child.try_wait(), Ok(None))
+    };
+    r.line(window().is_none(), "starts in the tray without a window", String::new());
+    let one = again(&[IN_TRAY]);
+    r.line(one && window().is_none(), "a second start in the tray changes nothing", String::new());
+    let one = again(&[]);
+    r.line(one && window().is_some(), "opening Float again opens its window", String::new());
+    let front = window().is_some_and(|w| unsafe { GetForegroundWindow() } == w);
+    r.line(front, "the window comes to the front", String::new());
+    let post = |to: Option<HWND>, msg, wp: u32, lp: u32| {
+        let _ = unsafe { PostMessageW(to, msg, WPARAM(wp as usize), LPARAM(lp as isize)) };
+        wait(500);
+    };
+    for (msg, wp, how) in [(WM_SYSCOMMAND, SC_MINIMIZE, "minimising"), (WM_CLOSE, 0, "closing")] {
+        post(Some(f.host), WM_TRAY, 0, WM_LBUTTONUP);
+        let opened = window();
+        post(opened, msg, wp, 0);
+        let running = matches!(f.child.try_wait(), Ok(None)) && f.host_is_there();
+        let ok = opened.is_some() && window().is_none() && running;
+        r.line(ok, &format!("a tray click opens it, {how} sends it back"), String::new());
+    }
+    drop(f);
+    wait(500);
+    let _f = Float::launch(&[]);
+    r.line(window().is_some(), "starting Float as an app opens its window", String::new());
 }
 
 /// The level control of the default speakers or microphone.

@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag such as v0.1.0 to build Float and draft a release with the exe attached.
+# Push a tag such as v0.1.0 to build Float and draft a release with the installer and exe attached.
 on:
   push:
     tags: ["v*"]
@@ -21,11 +21,15 @@ jobs:
           if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $version" }
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Build the installer
+        shell: pwsh
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\float.iss; exit $LASTEXITCODE'
       - name: Draft the release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Copy-Item target/release/float.exe float.exe
-          "$((Get-FileHash float.exe -Algorithm SHA256).Hash.ToLower())  float.exe" | Out-File float.exe.sha256 -Encoding ascii
-          gh release create $env:GITHUB_REF_NAME float.exe float.exe.sha256 --draft --generate-notes
+          Copy-Item target/release/float.exe, target/float-setup.exe .
+          $files = "float-setup.exe", "float.exe"
+          $files | ForEach-Object { "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $_" } | Out-File sha256.txt -Encoding ascii
+          gh release create $env:GITHUB_REF_NAME $files sha256.txt --draft --generate-notes

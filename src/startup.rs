@@ -6,14 +6,17 @@ use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::*;
 use windows::core::{PCWSTR, Result, w};
 
+use crate::app::IN_TRAY;
+
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 /// Where Task Manager notes the startup apps someone has switched off.
 const APPROVED: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const NAME: PCWSTR = w!("Float");
 
+/// `installer/float.iss` writes the same value.
 fn command() -> Option<String> {
-    Some(format!("\"{}\"", std::env::current_exe().ok()?.display()))
+    Some(format!("\"{}\" {IN_TRAY}", std::env::current_exe().ok()?.display()))
 }
 
 pub fn is_on() -> bool {

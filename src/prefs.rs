@@ -120,7 +120,8 @@ pub fn open() -> Result<()> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: instance,
-            hIcon: app::pill_icon()?,
+            // The one `build.rs` puts in the exe.
+            hIcon: LoadIconW(Some(instance), PCWSTR(1 as _)).unwrap_or_default(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS,
             ..Default::default()
@@ -133,7 +134,7 @@ pub fn open() -> Result<()> {
             Default::default(),
         )?;
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let (name, at) = (w!("Notch settings"), (work.left, work.top));
+        let (name, at) = (w!("Float"), (work.left, work.top));
         let hwnd = CreateWindowExW(
             WS_EX_APPWINDOW,
             CLASS,
@@ -370,8 +371,11 @@ impl Prefs {
     }
 
     fn frame(&self, d: &mut Painter) -> Result<()> {
-        let title = [span("Notch settings", 13.0, 500, d.look.muted)];
-        d.c.text(&title, At::Left(24.0), 20.0)?;
+        // The app icon, as in `design/icon.svg`.
+        d.c.fill(24.0, 12.0, 16.0, 16.0, 3.5, 0x131312)?;
+        d.c.fill(26.0, 17.5, 12.0, 5.0, 2.5, 0xe6e5e2)?;
+        d.c.inside([26.0, 17.5, 12.0, 5.0, 2.5], || d.c.fill(0.0, 0.0, 4.5, 5.0, 0.0, 0xd9764f))?;
+        d.c.text(&[span("Float", 13.0, 500, d.look.muted)], At::Left(48.0), 20.0)?;
         // Windows greys out this button on windows that can't be made bigger.
         let glyphs = [
             ("M1 6h10", d.look.muted),
@@ -722,11 +726,9 @@ fn outline(look: &Palette) -> u32 {
 fn press(hwnd: HWND, what: Do) {
     unsafe {
         match what {
-            Do::Close => {
+            // Both leave Float in the tray and give the window's memory back.
+            Do::Close | Do::Minimize => {
                 let _ = DestroyWindow(hwnd);
-            }
-            Do::Minimize => {
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
             }
             Do::Allow => {
                 // Saying no is fine too, and `answered` looks at what really changed.
@@ -842,6 +844,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_KILLFOCUS => {
                 with(|p| p.stop_recording());
             }
+            // The taskbar button and Win + Down.
+            WM_SYSCOMMAND if wp.0 as u32 & 0xfff0 == SC_MINIMIZE => press(hwnd, Do::Minimize),
             WM_DESTROY => {
                 with(|p| p.stop_recording());
                 PREFS.with(|p| p.borrow_mut().take());
