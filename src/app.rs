@@ -459,8 +459,10 @@ impl App {
         let on = self.model.game && self.model.settings.fps;
         match self.model.fps.filter(|_| on) {
             Some(fps) => {
-                if self.counter.is_none() {
-                    self.counter = Counter::new().ok();
+                let inside = self.game_pid.is_some_and(counter::fits_inside);
+                if self.counter.as_ref().is_none_or(|c| c.is_inside() != inside) {
+                    self.counter = None;
+                    self.counter = Counter::new(self.game_pid).ok();
                 }
                 let s = &self.model.settings;
                 let (corner, theme, by) = (s.corner, s.theme, SHIFTS[self.shift]);
@@ -1043,6 +1045,9 @@ impl App {
             self.place();
             self.show_counter();
         } else if is(Timer::Fps) {
+            if let Some(c) = &self.counter {
+                c.beat();
+            }
             let new = self.fps.as_ref().and_then(fps::Reader::latest);
             if new != self.model.fps {
                 self.model.fps = new;
