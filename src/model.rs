@@ -95,8 +95,6 @@ pub struct Model {
     pub held: Vec<PathBuf>,
     pub quiet: bool,
     pub timer: Option<Countdown>,
-    /// Frames per second of the game in front.
-    pub fps: Option<u32>,
     pub settings: Settings,
 }
 
@@ -162,11 +160,6 @@ impl Model {
 
     pub fn shows_load(&self) -> bool {
         self.view() == View::Load || self.shows(Bubble::Load)
-    }
-
-    /// Frames are only counted in a game, and only while the number shows somewhere.
-    pub fn wants_fps(&self) -> bool {
-        self.game && (self.settings.fps || self.shows(Bubble::Fps))
     }
 
     /// True while something on screen changes once a second.
@@ -316,22 +309,6 @@ mod tests {
         assert_eq!(name_of(&m.held), "brief.pdf");
         m.hold(vec!["C:/a/brief.pdf".into(), "C:/a/b.txt".into()]);
         assert_eq!(name_of(&m.held), "2 files");
-    }
-
-    #[test]
-    fn frames_are_only_counted_when_asked_for() {
-        let mut m = Model { game: true, ..playing() };
-        assert!(!m.wants_fps());
-        m.settings.fps = true;
-        assert!(m.wants_fps());
-        m.game = false;
-        assert!(!m.wants_fps());
-        m.settings.fps = false;
-        m.settings.bubbles = [Bubble::Clock, Bubble::Fps];
-        m.game = true;
-        assert!(!m.wants_fps());
-        m.open = true;
-        assert!(m.wants_fps());
     }
 
     #[test]

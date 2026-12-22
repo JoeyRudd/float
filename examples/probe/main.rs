@@ -5,7 +5,6 @@
 //!     cargo run --release --example probe -- live      # music, volume and mic
 //!     cargo run --release --example probe -- settings  # the settings window
 //!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
-//!     cargo run --release --example probe -- fps       # the FPS counter, about 50 s
 //!     cargo run --release --example probe -- direct    # how game frames reach the screen, about 40 s
 //!     cargo run --release --example probe -- measure   # RAM and CPU, about 70 s
 //!     cargo run --release --example probe -- shots DIR # one .bmp per state
@@ -421,6 +420,34 @@ fn check() -> bool {
         send(&[key(0x01, false), key(0x01, true)]);
         wait(1100);
         r.line(hidden(), "Esc closes it", String::new());
+
+        // Nobody touches it: it goes away. The pointer is on it: it stays.
+        let closes = || {
+            let start = Instant::now();
+            while open_now(&f) && start.elapsed().as_millis() < 8000 {
+                wait(5);
+            }
+            start.elapsed().as_millis()
+        };
+        point_at(POINT { x: width / 2, y: height - 200 });
+        f.hotkey(OPEN_OR_CLOSE);
+        wait(200);
+        let was = open_now(&f);
+        let ms = closes() + 200;
+        let ok = was && (3800..=4400).contains(&ms);
+        r.line(ok, "closes by itself over the game", format!("{ms} ms, design 4000"));
+        wait(1000);
+        r.line(hidden(), "and is gone from the screen", String::new());
+        f.hotkey(OPEN_OR_CLOSE);
+        wait(500);
+        point_at(p);
+        wait(5000);
+        r.line(open_now(&f), "stays while the pointer is on it", String::new());
+        point_at(POINT { x: width / 2, y: height - 200 });
+        let ms = closes();
+        let ok = (900..=1300).contains(&ms);
+        r.line(ok, "closes after the pointer leaves", format!("{ms} ms, design 1000"));
+        r.line(front(), "the game kept focus throughout", String::new());
     }
     let _ = unsafe { DestroyWindow(game) };
     let _ = unsafe { SetForegroundWindow(before) };
@@ -490,6 +517,21 @@ fn live() -> bool {
     };
     let near =
         |a: u32, b: u32| [0, 8, 16].iter().all(|s| (a >> s & 255).abs_diff(b >> s & 255) < 6);
+    // Dims after 5 s and takes 1.2 s over it. After that only the bars can change.
+    wait(6500);
+    let pill = shapes(View::Play, false)[0];
+    let at = f.screen(pill.l + 188.0, pill.t);
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        let now = capture(at.x, at.y, (14.0 * f.k) as i32, (36.0 * f.k) as i32);
+        if !seen.contains(&now) {
+            seen.push(now);
+        }
+        wait(70);
+    }
+    let ok = seen.len() > 3;
+    r.line(ok, "the bars keep moving once dimmed", format!("{} pictures of 8", seen.len()));
+
     f.hotkey(OPEN_OR_CLOSE);
     wait(700);
     let (cover, bar) = (pixel(56.0, 20.0), pixel(176.0, 88.0));
@@ -621,8 +663,8 @@ fn settings() -> bool {
     let (got, want) = ((size.right - size.left) as f64, WIN_W * f.k * 1.15);
     r.line((got - want).abs() < 2.0, "Large makes it bigger", format!("{got} px, wanted {want}"));
     win.page(1);
-    // Mic: FPS is last now, so it is a little further left.
-    win.click(775.0, 247.0);
+    // Mic.
+    win.click(815.0, 247.0);
     win.click(815.0, 312.0);
     win.page(2);
     win.click(820.0, 137.0);
@@ -843,95 +885,6 @@ fn files(dir: Option<&String>) -> bool {
     r.0
 }
 
-/// The number in the FPS counter, if it is showing.
-fn counter() -> Option<(HWND, f64)> {
-    unsafe {
-        let hwnd = FindWindowW(COUNTER_CLASS, None).ok()?;
-        let mut text = [0u16; 16];
-        let n = GetWindowTextW(hwnd, &mut text) as usize;
-        let shown = IsWindowVisible(hwnd).as_bool();
-        let fps = String::from_utf16_lossy(&text[..n]).parse().ok()?;
-        shown.then_some((hwnd, fps))
-    }
-}
-
-/// Compares the counter with stand-in games that know their own rate. Needs the
-/// permission that Float asks for.
-fn fps(dir: Option<&String>) -> bool {
-    let mut r = Report(true);
-    if float::access::now() != float::access::Access::Ready {
-        println!("FAIL this account may not listen to frames yet. Turn on FPS in Float first.");
-        return false;
-    }
-    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-    let bubbles = [Bubble::Clock, Bubble::Fps];
-    let f = Float::with(&Settings { fps: true, bubbles, ..Settings::default() });
-    let handle = unsafe {
-        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, f.child.id()).unwrap()
-    };
-    let front = |game: HWND| unsafe {
-        let _ = SetForegroundWindow(game);
-        if GetForegroundWindow() != game && f.under(350.0, 400.0) == game {
-            real_click();
-        }
-        wait(300);
-        GetForegroundWindow() == game
-    };
-    r.line(counter().is_none(), "no counter outside games", String::new());
-
-    type Make = fn(HWND) -> windows::core::Result<game::Game>;
-    let kinds: [(&str, Make, [f64; 2]); 2] = [
-        ("DirectX", game::Game::directx, [60.0, 144.0]),
-        ("OpenGL", game::Game::opengl, [90.0, 60.0]),
-    ];
-    for (name, make, rates) in kinds {
-        let hwnd = backdrop(0, 0, width, height, false);
-        let game = make(hwnd).expect(name);
-        r.line(front(hwnd), &format!("stand-in {name} game has focus"), String::new());
-        for rate in rates {
-            game.play(rate, 3.0);
-            let real = game.play(rate, 1.5);
-            let seen = counter().map(|c| c.1);
-            let ok = seen.is_some_and(|s| (s - real).abs() <= real * 0.05 + 1.0);
-            r.line(ok, &format!("counts {name} frames"), format!("{seen:?}, really {real:.1}"));
-        }
-        if let (Some((c, _)), "DirectX") = (counter(), name) {
-            let mut b = RECT::default();
-            unsafe { GetWindowRect(c, &mut b).unwrap() };
-            let through =
-                unsafe { WindowFromPoint(POINT { x: b.left + 20, y: b.top + 10 }) } == hwnd;
-            r.line(through, "clicks go through the counter", String::new());
-            f.hotkey(OPEN_OR_CLOSE);
-            game.play(144.0, 1.0);
-            if let Some(dir) = dir {
-                std::fs::create_dir_all(dir).unwrap();
-                save(format!("{dir}/fps-game.bmp"), f.x, 0, width - f.x, 140);
-            }
-            f.hotkey(CLOSE);
-            let before = usage(handle);
-            let t = Instant::now();
-            game.play(144.0, 9.0);
-            let after = usage(handle);
-            println!(
-                "     counting at 144 fps: {:.1} MB RAM, {:.2}% of one core, {:.1} Mcycles/s",
-                after.2,
-                (after.0 - before.0) / t.elapsed().as_secs_f64() * 100.0,
-                (after.1 - before.1) as f64 / 1e6 / t.elapsed().as_secs_f64(),
-            );
-        }
-        // Still fullscreen, but no frames: a film in a browser looks like this.
-        if name == "DirectX" {
-            wait(4500);
-            r.line(counter().is_none(), "goes away when no frames come", String::new());
-        }
-        drop(game);
-        let _ = unsafe { DestroyWindow(hwnd) };
-        wait(1500);
-        r.line(counter().is_none(), "goes away with the game", String::new());
-    }
-    r.0
-}
-
 /// Whether Windows can still send a borderless game's frames straight to the screen with
 /// Float around. Variable refresh rate works best that way.
 fn direct() -> bool {
@@ -940,15 +893,14 @@ fn direct() -> bool {
         "{:<28} {:>8} {:>10} {:>5} {:>7} {:>10}",
         "", "composed", "own layer", "none", "failed", "no answer"
     );
-    let states: [(&str, Option<bool>, bool); 4] = [
-        ("without Float", None, false),
-        ("Float, nothing showing", Some(false), false),
-        ("notch open", Some(false), true),
-        ("FPS counter", Some(true), false),
+    let states: [(&str, bool, bool); 3] = [
+        ("without Float", false, false),
+        ("Float, nothing showing", true, false),
+        ("notch open", true, true),
     ];
     let mut r = Report(true);
     for (name, float, open) in states {
-        let f = float.map(|fps| Float::with(&Settings { fps, ..Settings::default() }));
+        let f = float.then(Float::start);
         let hwnd = backdrop(0, 0, width, height, false);
         let game = game::Game::flip(hwnd).expect("a DirectX 11 game");
         unsafe {
@@ -959,72 +911,22 @@ fn direct() -> bool {
         }
         wait(300);
         let focus = unsafe { GetForegroundWindow() } == hwnd;
+        // Give Float time to notice the game and hide.
+        game.paths(144.0, 2.0);
         if let (Some(f), true) = (&f, open) {
             f.hotkey(OPEN_OR_CLOSE);
         }
-        // Also gives the counter time to appear.
-        game.paths(144.0, 3.5);
-        let [a, b, c, d, e] = game.paths(144.0, 5.0);
+        game.paths(144.0, 0.6);
+        // It closes by itself after 4 s.
+        let [a, b, c, d, e] = game.paths(144.0, 3.0);
         println!("{name:<28} {a:>8} {b:>10} {c:>5} {d:>7} {e:>10}");
         r.line(focus, "game has focus", String::new());
-        r.line(counter().is_some() == (float == Some(true)), "counter as expected", String::new());
         drop(game);
         let _ = unsafe { DestroyWindow(hwnd) };
         drop(f);
         wait(500);
     }
     r.0
-}
-
-/// Seconds of CPU time and cycles so far, and MB of RAM now.
-fn usage(handle: HANDLE) -> (f64, u64, f64) {
-    unsafe {
-        let (mut a, mut b, mut k, mut u) = Default::default();
-        GetProcessTimes(handle, &mut a, &mut b, &mut k, &mut u).unwrap();
-        let t = |f: FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
-        let mut cycles = 0;
-        QueryProcessCycleTime(handle, &mut cycles).unwrap();
-        let mut m = PROCESS_MEMORY_COUNTERS_EX2::default();
-        let size = size_of_val(&m) as u32;
-        GetProcessMemoryInfo(handle, (&raw mut m).cast(), size).unwrap();
-        ((t(k) + t(u)) as f64 / 1e7, cycles, m.PrivateWorkingSetSize as f64 / 1048576.0)
-    }
-}
-
-/// Pictures of the FPS settings, including the ones before Windows has given its OK.
-fn fps_shots(dir: &str) -> bool {
-    std::fs::create_dir_all(dir).unwrap();
-    for (name, access, on) in
-        [("missing", "missing", false), ("sign-in", "after sign-in", true), ("on", "", true)]
-    {
-        // Only this program's own threads could read it meanwhile, and it has none here.
-        unsafe { std::env::set_var("FLOAT_FPS_ACCESS", access) };
-        let f = Float::with(&Settings { fps: on, ..Settings::default() });
-        let win = Window::open(&f);
-        let shot = |what: &str| {
-            let mut r = RECT::default();
-            unsafe { GetWindowRect(win.0, &mut r).unwrap() };
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            save(format!("{dir}/set-{name}-{what}.bmp"), r.left, r.top, w, h);
-        };
-        win.page(4);
-        if !on {
-            win.click(830.0, 267.0);
-        }
-        shot("games");
-        win.page(1);
-        win.click(828.0, 247.0);
-        wait(300);
-        shot("contents");
-        let kept = saved().bubbles[1] != Bubble::Fps;
-        if !on && !kept {
-            println!("FAIL chose FPS without permission");
-            return false;
-        }
-        drop(f);
-        wait(400);
-    }
-    true
 }
 
 fn measure() -> bool {
@@ -1159,15 +1061,11 @@ fn main() {
         Some("live") => live(),
         Some("settings") => settings(),
         Some("files") => files(args.get(2)),
-        Some("fps") => fps(args.get(2)),
         Some("direct") => direct(),
-        Some("fps-shots") => fps_shots(args.get(2).map_or("shots", |s| s)),
         Some("measure") => measure(),
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
-            println!(
-                "use: probe check | live | settings | files | fps | direct | measure | shots DIR | fps-shots DIR"
-            );
+            println!("use: probe check | live | settings | files | direct | measure | shots DIR");
             false
         }
     };

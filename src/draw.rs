@@ -227,7 +227,6 @@ impl Canvas<'_> {
                 };
                 self.bubble(label, &clock(m.timer_left(now).ceil()))
             }
-            Content::Bubble(Bubble::Fps) => self.bubble("FPS", &number(m.fps)),
             Content::Bubble(Bubble::Mic) => self.bubble(
                 "Mic",
                 match m.levels.mic_muted {

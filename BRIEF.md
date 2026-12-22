@@ -9,7 +9,7 @@ Status: design approved 22 Dec 2026. No app code written yet.
 - `design/*.jpg`: open notch, settings, light theme, in-game overlay.
 - Online copy (private): https://claude.ai/artifact/Ukc3DPNdxNyg7CAJNLDs4Y, board "B. Float, refined". Ignore the other boards.
 
-If this brief and the prototype disagree, follow the prototype, except for FPS, which is not drawn yet.
+If this brief and the prototype disagree, follow the prototype.
 
 ## Goals, in order
 
@@ -55,7 +55,7 @@ Album art fills the full height of the left end. Clicks in the gaps must reach t
 - Volume, mic and file events show for about 1.6 s, then return to the previous state. They stay while the pointer is over them.
 - Scrolling over the notch changes volume.
 - With nothing playing: hide (default), clock or PC load. The top edge brings it back.
-- OLED: after about 5 s without a change, text dims to 55%. Position shifts by 1-2 px every few seconds in the prototype; use a much slower interval in the app.
+- OLED: after about 5 s without a change, text dims to 55%. The playing bars keep moving, unlike in the prototype, so Float doesn't look frozen. Position shifts by 1-2 px every few seconds in the prototype; use a much slower interval in the app.
 
 ## Colour
 
@@ -77,7 +77,7 @@ Accent comes from album art by default, or Sand, Moss or Sky. Use it only for pr
 - Clock
 - File drop: hold a file, drag it out later
 - Game overlay
-- FPS counter (needs design): a bubble choice, plus an optional small in-game counter, off by default, dimmed and shifted for OLED
+- No FPS: Float is for quick controls, not for monitoring hardware
 
 ## Settings pages
 
@@ -87,9 +87,8 @@ Look, Contents, Behaviour, Screen care, Games. Changes apply at once and briefly
 
 - Only an ordinary topmost window and `RegisterHotKey`.
 - Never inject, hook graphics, read game memory, install a driver or use a low-level keyboard hook.
-- One exception, being tried out: the FPS number may be drawn into a Vulkan game's own frames by the Vulkan layer in `layer/`, only in games on its list, and never in online games with anti-cheat. A window over a game upsets variable refresh rate at high refresh rates. The layer copies a picture in, and reads nothing from the game.
-- FPS comes from Windows event tracing (ETW), as PresentMon does. It needs admin rights or Performance Log Users membership; ask only when FPS is turned on.
-- Nothing shows in games until the shortcut is pressed, unless the FPS counter is on.
+- The Vulkan layer in `layer/` was tried for an in-game FPS number and is shelved. Float doesn't use it.
+- Nothing shows in games until the shortcut is pressed. The notch then closes by itself after 4 s, or 1 s after the pointer leaves it.
 - No promise can be made for every anti-cheat. Exclusive fullscreen may hide the overlay; recommend borderless.
 
 ## Known risks
@@ -102,7 +101,7 @@ Look, Contents, Behaviour, Screen care, Games. Changes apply at once and briefly
 
 1. Native window, shapes, animation, hover, click-through gaps, game shortcut. Placeholder content. Measure RAM and CPU.
 2. Real music, volume, mic, PC load, clock.
-3. Timer, file drop, settings window, FPS (design it first).
+3. Timer, file drop, settings window.
 4. Multiple monitors, display scaling, more games, installer.
 
 Step 1 is done when it runs on the PC, matches the prototype's motion, passes clicks through the gaps, opens over a borderless game, and has recorded RAM and idle CPU numbers.

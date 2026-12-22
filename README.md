@@ -5,13 +5,13 @@ A floating dynamic notch for Windows desktops, written in native Rust.
 ![The open notch over a game](design/game-overlay.jpg)
 
 `BRIEF.md` has the goals, rules and build order. `design/prototype.html` is the
-source of truth for how Float looks and moves, `design/fps.html` for the FPS
-counter, and `design/launcher.html` for the installer, the window and the tray.
+source of truth for how Float looks and moves, and
+`design/launcher.html` for the installer, the window and the tray.
 
 ## Status
 
 Build steps 1 to 3 of 4: the window, motion and game shortcut, live music, volume, mic, PC
-load and clock, the timer, file drop, the settings window and the FPS counter. From step 4,
+load and clock, the timer, file drop and the settings window. From step 4,
 the installer and app icon are done.
 
 Music comes from the Windows media controls, so it works with any app that reports to
@@ -44,14 +44,13 @@ menu has the timer and Quit. Add `-- --tray` to start without the window, as Win
 - **Files:** drag files onto the notch, or onto the top edge of the screen when it is
   hidden. Drag the file icon out again when you need them. Float only remembers where the
   files are, until it quits. It never copies or moves them.
-- **FPS:** turn on the counter in Settings, Games, or put FPS in a bubble. Float counts the
-  frames Windows announces (ETW), as PresentMon does, and never touches the game. Windows
-  only allows that for the Performance Log Users group, so the first time it asks an
-  administrator to add you, and you sign out and back in once.
-  **Known problem:** anything Float shows over a game, the counter or the open notch, can
-  upset variable refresh rate (VRR). On the PC below it does at 1440p 320 Hz. In tests with
-  a stand-in counter it did not at 240 Hz or lower. `layer/` tries a way around this for
-  Vulkan games. It is an experiment, and nothing installs it yet.
+- **Games:** nothing shows until you press the shortcut. The notch then closes by itself
+  after 4 seconds, or a second after the pointer leaves it.
+  **Known problem:** while the notch is open over a game it can
+  upset variable refresh rate (VRR). On the PC below it does at 1440p 320 Hz.
+
+`layer/` is a shelved experiment that draws an FPS number inside Vulkan games. Float no
+longer uses it.
 
 Settings are kept in `%APPDATA%\Float\settings.txt`.
 
@@ -70,7 +69,6 @@ cargo run --release --example probe -- check
 cargo run --release --example probe -- live
 cargo run --release --example probe -- settings
 cargo run --release --example probe -- files
-cargo run --release --example probe -- fps
 cargo run --release --example probe -- measure
 ```
 
@@ -78,8 +76,7 @@ cargo run --release --example probe -- measure
 for a few seconds, then opens Float as an app and sends it to the tray. `live` plays a silent stand-in song, nudges the volume and mutes the
 mic, then puts them back. `settings` clicks through the settings window and presses keys.
 `files` drags a file in and out with the real pointer and runs a one minute timer.
-`fps` compares the counter with fullscreen DirectX and OpenGL windows that know their own
-rate. `measure` reports RAM and CPU. Your own settings are left alone.
+`measure` reports RAM and CPU. Your own settings are left alone.
 
 ## Measurements
 
@@ -95,7 +92,6 @@ Windows counts CPU time in steps of about 0.17% here, so small figures are rough
 | Hidden, after being open | 14.2 MB | 0.000% |
 | Window open | 22.8 MB | 0.000% |
 | Hidden, after sending the window to the tray | 15.2 MB | 0.000% |
-| Counting frames in a 144 FPS game (step 3 build) | 10.4 MB | 0.17% |
 
 Float draws with the Windows software driver (WARP) because the graphics card driver
 added 15 to 19 MB in step 1. Set `FLOAT_GPU=1` to compare. Work done by the Windows
