@@ -5,15 +5,27 @@ A floating dynamic notch for Windows desktops, written in native Rust.
 ![The open notch over a game](design/game-overlay.jpg)
 
 `BRIEF.md` has the goals, rules and build order. `design/prototype.html` is the
-source of truth for how Float looks and moves, and `design/fps.html` for the FPS counter.
+source of truth for how Float looks and moves, `design/fps.html` for the FPS
+counter, and `design/launcher.html` for the installer, the window and the tray.
 
 ## Status
 
 Build steps 1 to 3 of 4: the window, motion and game shortcut, live music, volume, mic, PC
-load and clock, the timer, file drop, the settings window and the FPS counter.
+load and clock, the timer, file drop, the settings window and the FPS counter. From step 4,
+the installer and app icon are done.
 
 Music comes from the Windows media controls, so it works with any app that reports to
 them, such as Spotify or a browser tab.
+
+## Install
+
+Run `float-setup.exe`. It installs for your account only, so it doesn't ask for an
+administrator. Run a newer one to update. Windows may warn about an unknown publisher,
+because Float isn't signed. Uninstall it from Windows Settings, Apps. Your settings file stays.
+
+Opening Float shows its window, also when it is already running. Closing or minimising the
+window leaves Float in the tray and gives the window's memory back. Click the tray icon to
+open the window, or right click it for the menu.
 
 ## Build
 
@@ -24,8 +36,8 @@ Tools with the C++ tools and a Windows SDK.
 cargo run --release
 ```
 
-Hover over the notch or press `Alt` + `` ` `` to open it, and `Esc` to close it. The tray icon
-has Settings, the timer and Quit.
+Hover over the notch or press `Alt` + `` ` `` to open it, and `Esc` to close it. The tray
+menu has the timer and Quit. Add `-- --tray` to start without the window, as Windows does.
 
 - **Timer:** start one from the tray, or put Timer in a bubble (Settings, Contents). Tap
   the bubble to start or pause, and scroll over it to change the time.
@@ -42,6 +54,9 @@ has Settings, the timer and Quit.
   Vulkan games. It is an experiment, and nothing installs it yet.
 
 Settings are kept in `%APPDATA%\Float\settings.txt`.
+
+To build the installer, get [Inno Setup 6](https://jrsoftware.org/isinfo.php), then run its
+`ISCC.exe` on `installer/float.iss` after a release build. It writes `target/float-setup.exe`.
 
 If linking fails with a path error, the folder path is too long. Move the project
 somewhere shorter or set `CARGO_TARGET_DIR`.
@@ -60,7 +75,7 @@ cargo run --release --example probe -- measure
 ```
 
 `probe` runs the real app on your PC. `check` moves the pointer and covers the screen
-for a few seconds. `live` plays a silent stand-in song, nudges the volume and mutes the
+for a few seconds, then opens Float as an app and sends it to the tray. `live` plays a silent stand-in song, nudges the volume and mutes the
 mic, then puts them back. `settings` clicks through the settings window and presses keys.
 `files` drags a file in and out with the real pointer and runs a one minute timer.
 `fps` compares the counter with fullscreen DirectX and OpenGL windows that know their own
@@ -89,7 +104,7 @@ compositor (`dwm.exe`) is not counted here.
 ## Workflow
 
 `main` always builds. Work happens on a branch and lands through a pull request once
-CI passes. Pushing a tag such as `v0.1.0` drafts a release with the exe attached.
+CI passes. Pushing a tag such as `v0.1.0` drafts a release with the installer and exe attached.
 
 ## Licences
 

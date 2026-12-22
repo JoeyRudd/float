@@ -18,7 +18,7 @@ use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, Sleep};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::*;
@@ -45,7 +45,8 @@ pub const INPUT_CLASS: PCWSTR = w!("FloatInput");
 pub const SETTINGS_CLASS: PCWSTR = prefs::CLASS;
 pub const COUNTER_CLASS: PCWSTR = counter::CLASS;
 
-const WM_TRAY: u32 = WM_APP + 1;
+/// From the tray icon.
+pub const WM_TRAY: u32 = WM_APP + 1;
 const WM_CHECK_GAME: u32 = WM_APP + 2;
 const WM_APPBAR: u32 = WM_APP + 3;
 const WM_MEDIA: u32 = WM_APP + 4;
@@ -59,6 +60,9 @@ const HOTKEY_ESC: i32 = 2;
 const HOTKEY_TRY: i32 = 3;
 /// Scan code of the key left of 1.
 const BACKQUOTE: u32 = 0x29;
+
+/// Start with only the notch and the tray icon, as when Windows starts Float.
+pub const IN_TRAY: &str = "--tray";
 
 /// Tray menu commands. Also what the probe sends to put Float in a known state.
 pub const CMD_MUSIC: usize = 101;
@@ -164,10 +168,31 @@ pub fn show_error(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Float could not start"), MB_ICONERROR) };
 }
 
-pub fn run() -> Result<()> {
+/// Float is already running, so have that one open its window.
+fn wake() {
+    unsafe {
+        // It may only just have started.
+        for _ in 0..20 {
+            if let Ok(host) = FindWindowW(HOST_CLASS, None) {
+                let mut pid = 0;
+                GetWindowThreadProcessId(host, Some(&mut pid));
+                // Windows lets us come forward, because we were just clicked. Pass that on.
+                let _ = AllowSetForegroundWindow(pid);
+                let _ = PostMessageW(Some(host), WM_COMMAND, WPARAM(CMD_SETTINGS), LPARAM(0));
+                return;
+            }
+            Sleep(100);
+        }
+    }
+}
+
+pub fn run(in_tray: bool) -> Result<()> {
     unsafe {
         let _one = CreateMutexW(None, false, w!("Local\\Float.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !in_tray {
+                wake();
+            }
             return Ok(());
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
@@ -261,6 +286,10 @@ pub fn run() -> Result<()> {
         let mut bar = appbar(host);
         SHAppBarMessage(ABM_NEW, &mut bar);
         let _ = PostMessageW(Some(host), WM_CHECK_GAME, WPARAM(0), LPARAM(0));
+
+        if !in_tray {
+            let _ = PostMessageW(Some(host), WM_COMMAND, WPARAM(CMD_SETTINGS), LPARAM(0));
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1259,7 +1288,7 @@ fn drag_out(input: HWND) {
 }
 
 /// A white pill on a clear background.
-pub(crate) fn pill_icon() -> Result<HICON> {
+fn pill_icon() -> Result<HICON> {
     const N: usize = 32;
     let mut px = [0u8; N * N * 4];
     for (i, p) in px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -1293,7 +1322,8 @@ fn tray_menu(host: HWND) -> Result<usize> {
     unsafe {
         let menu = CreatePopupMenu()?;
         let usable = |on| if on { MF_STRING } else { MF_GRAYED };
-        AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Settings"))?;
+        AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Open Float"))?;
+        SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0)?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         let play = if playing { w!("Pause music") } else { w!("Play music") };
         AppendMenuW(menu, usable(song), CMD_MUSIC, play)?;
@@ -1370,10 +1400,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             Some(())
         }
         WM_TRAY => {
-            if matches!(lp.0 as u32, WM_RBUTTONUP | WM_LBUTTONUP)
-                && let Ok(id) = tray_menu(hwnd)
-            {
-                command(id);
+            match lp.0 as u32 {
+                WM_LBUTTONUP => command(CMD_SETTINGS),
+                WM_RBUTTONUP => command(tray_menu(hwnd).unwrap_or(0)),
+                _ => {}
             }
             Some(())
         }

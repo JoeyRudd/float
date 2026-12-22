@@ -7,7 +7,8 @@ fn main() {
     {
         std::process::exit(float::access::grant(person));
     }
-    if let Err(e) = float::app::run() {
+    let in_tray = args[1..].iter().any(|a| a == float::app::IN_TRAY);
+    if let Err(e) = float::app::run(in_tray) {
         float::app::show_error(&e.to_string());
         std::process::exit(1);
     }
