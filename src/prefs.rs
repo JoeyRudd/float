@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
+use crate::access::{self, Access};
 use crate::app::{self, Preview};
 use crate::draw::{At, Canvas, color, span};
 use crate::settings::*;
@@ -32,6 +33,7 @@ const LEFT: f32 = 216.0;
 const RIGHT: f32 = 848.0;
 /// Top of the first thing under a page's heading.
 const TOP: f32 = 104.0;
+const ASK: &str = "Windows asks for permission once, then you sign out and back in";
 /// The grey behind the little notches on the Look page.
 const DESKTOP: u32 = 0x7d898b;
 
@@ -62,6 +64,11 @@ enum Do {
     Shift,
     Games,
     Record,
+    Fps,
+    Corner(Corner),
+    /// Go ahead with asking Windows for permission, or don't.
+    Allow,
+    NotNow,
     Minimize,
     Close,
 }
@@ -76,6 +83,9 @@ struct Prefs {
     /// Why the last key press was turned down.
     refused: Option<&'static str>,
     startup: bool,
+    access: Access,
+    /// The FPS choice that is waiting for permission.
+    asking: Option<Do>,
     zones: Vec<([f32; 4], Do)>,
     over: Option<Do>,
     down: Option<Do>,
@@ -151,6 +161,8 @@ pub fn open() -> Result<()> {
                 recording: false,
                 refused: None,
                 startup: startup::is_on(),
+                access: access::now(),
+                asking: None,
                 zones: Vec::new(),
                 over: None,
                 down: None,
@@ -247,6 +259,21 @@ impl Painter<'_> {
         self.c.fill(l, t, 36.0, 20.0, 10.0, back)?;
         self.c.fill(l + at - 6.0, t + 4.0, 12.0, 12.0, 6.0, knob)?;
         self.zone(RIGHT - 40.0, mid - 22.0, 44.0, 44.0, what);
+        Ok(())
+    }
+
+    /// Go ahead or not, in place of a switch.
+    fn ask(&mut self, mid: f32) -> Result<()> {
+        let yes = [span("Continue", 14.0, 600, self.look.text)];
+        let no = [span("Not now", 14.0, 500, self.look.muted)];
+        let w = self.c.measure(&yes)? + 32.0;
+        let x = RIGHT - w;
+        self.c.fill(x, mid - 22.0, w, 44.0, 6.0, self.look.field)?;
+        self.c.text(&yes, At::Middle(x + w / 2.0), mid)?;
+        let n = self.c.measure(&no)? + 24.0;
+        self.c.text(&no, At::Middle(x - 8.0 - n / 2.0), mid)?;
+        self.zone(x - 8.0 - n, mid - 22.0, n, 44.0, Do::NotNow);
+        self.zone(x, mid - 22.0, w, 44.0, Do::Allow);
         Ok(())
     }
 
@@ -447,7 +474,23 @@ impl Prefs {
         let mid = d.row(214.0, name, "")?;
         d.choose(mid, Bubble::ALL, s.bubbles[self.slot], Bubble::label, Do::Bubble)?;
         let mid = d.row(279.0, "With nothing playing", "")?;
-        d.choose(mid, Idle::ALL, s.idle, Idle::label, Do::Idle)
+        d.choose(mid, Idle::ALL, s.idle, Idle::label, Do::Idle)?;
+        // Only while there is something to say about permission.
+        if self.asking.is_some() {
+            let mid = d.row(344.0, "FPS", ASK)?;
+            d.ask(mid)?;
+        } else if s.bubbles.contains(&Bubble::Fps) && self.access != Access::Ready {
+            d.row(344.0, "FPS", self.fps_note())?;
+        }
+        Ok(())
+    }
+
+    fn fps_note(&self) -> &'static str {
+        match self.access {
+            Access::Ready => "A small dimmed number while you play",
+            Access::AfterSignIn => "Sign out of Windows and back in to finish",
+            Access::Missing => "Windows no longer allows this. Turn it off and on to ask again",
+        }
     }
 
     fn behaviour(&self, d: &mut Painter, s: &Settings) -> Result<()> {
@@ -477,6 +520,18 @@ impl Prefs {
         d.c.fill(RIGHT - w, mid - 22.0, w, 44.0, 6.0, d.look.field)?;
         d.c.text(&name, At::Middle(RIGHT - w / 2.0), mid)?;
         d.zone(RIGHT - w, mid - 22.0, w, 44.0, Do::Record);
+
+        if self.asking.is_some() {
+            let mid = d.row(TOP + 130.0, "FPS counter", ASK)?;
+            return d.ask(mid);
+        }
+        let note = if s.fps { self.fps_note() } else { "A small dimmed number while you play" };
+        let mid = d.row(TOP + 130.0, "FPS counter", note)?;
+        d.switch(mid, s.fps, Do::Fps)?;
+        if s.fps {
+            let mid = d.row(TOP + 195.0, "Counter corner", "")?;
+            d.choose(mid, Corner::ALL, s.corner, Corner::label, Do::Corner)?;
+        }
         Ok(())
     }
 
@@ -504,9 +559,22 @@ impl Prefs {
             self.stop_recording();
         }
         match what {
-            Do::Page(p) => self.page = p,
+            Do::Page(p) => {
+                self.page = p;
+                self.asking = None;
+            }
+            // Turning FPS on is the only time Float asks for anything.
+            Do::Fps | Do::Bubble(Bubble::Fps)
+                if self.access == Access::Missing && !self.has(what) =>
+            {
+                self.asking = Some(what);
+            }
+            Do::Fps => app::change(false, |s| s.fps = !s.fps),
+            Do::Corner(v) => app::change(false, |s| s.corner = v),
+            Do::NotNow => self.asking = None,
             Do::Restore => {
                 self.slot = 1;
+                self.asking = None;
                 app::change(true, |s| *s = Settings::default());
             }
             Do::Theme(v) => app::change(true, |s| s.theme = v),
@@ -515,6 +583,7 @@ impl Prefs {
             Do::Motion(v) => app::change(true, |s| s.motion = v),
             Do::Slot(v) => self.slot = v,
             Do::Bubble(v) => {
+                self.asking = None;
                 let slot = self.slot;
                 app::change(true, |s| s.set_bubble(slot, v));
             }
@@ -533,7 +602,26 @@ impl Prefs {
                 // Otherwise the current shortcut would open the notch, not reach us.
                 app::pause_shortcut(true);
             }
-            Do::Minimize | Do::Close => {}
+            Do::Allow | Do::Minimize | Do::Close => {}
+        }
+        self.redraw();
+    }
+
+    /// Whether an FPS choice is already on.
+    fn has(&self, what: Do) -> bool {
+        app::preview().is_some_and(|p| match what {
+            Do::Fps => p.settings.fps,
+            _ => p.settings.bubbles[self.slot] == Bubble::Fps,
+        })
+    }
+
+    /// Windows has answered. Without its OK, FPS simply stays off.
+    fn answered(&mut self) {
+        self.access = access::now();
+        if let Some(what) = self.asking.take()
+            && self.access != Access::Missing
+        {
+            self.act(what);
         }
         self.redraw();
     }
@@ -639,6 +727,11 @@ fn press(hwnd: HWND, what: Do) {
             }
             Do::Minimize => {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+            Do::Allow => {
+                // Saying no is fine too, and `answered` looks at what really changed.
+                let _ = access::ask();
+                with(|p| p.answered());
             }
             _ => {
                 with(|p| p.act(what));

@@ -29,7 +29,9 @@ use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
 use crate::art::Art;
 use crate::audio::{Audio, Change};
+use crate::counter::{self, Counter};
 use crate::draw::{Fonts, Pointer};
+use crate::fps;
 use crate::layout::{self, Button, CATCH, EDGE, Hit, Rect, View, WIN_H, WIN_W, shapes};
 use crate::load::Reader;
 use crate::media::{Ask, Media};
@@ -41,6 +43,7 @@ use crate::{drop, prefs};
 pub const HOST_CLASS: PCWSTR = w!("FloatHost");
 pub const INPUT_CLASS: PCWSTR = w!("FloatInput");
 pub const SETTINGS_CLASS: PCWSTR = prefs::CLASS;
+pub const COUNTER_CLASS: PCWSTR = counter::CLASS;
 
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CHECK_GAME: u32 = WM_APP + 2;
@@ -85,6 +88,8 @@ enum Timer {
     Game,
     Rest,
     Clock,
+    /// Once a second while frames are being counted.
+    Fps,
 }
 
 const HOVER_MS: u32 = 140;
@@ -115,6 +120,13 @@ struct App {
     audio: Option<Audio>,
     /// Exists only while PC load is on screen.
     load: Option<Reader>,
+    /// The program in front, while it is a game.
+    game_pid: Option<u32>,
+    /// The game whose frames are being counted, even if that didn't work.
+    fps_for: Option<u32>,
+    fps: Option<fps::Reader>,
+    /// Exists only while there is a number to show.
+    counter: Option<Counter>,
     born: Instant,
     scale: f64,
     animate: bool,
@@ -201,6 +213,10 @@ pub fn run() -> Result<()> {
             media: Media::start(post(host, WM_MEDIA)),
             audio: Audio::new(host.0 as isize, audio_changed).ok(),
             load: None,
+            game_pid: None,
+            fps_for: None,
+            fps: None,
+            counter: None,
             born: Instant::now(),
             scale: 1.0,
             animate: true,
@@ -307,12 +323,12 @@ unsafe extern "system" fn foreground_changed(
     });
 }
 
-/// True when the window in front covers the whole main monitor, as games do.
-fn fullscreen_in_front() -> bool {
+/// The program in front, if its window covers the whole main monitor as games do.
+fn game_in_front() -> Option<u32> {
     unsafe {
         let front = GetForegroundWindow();
         if front.is_invalid() {
-            return false;
+            return None;
         }
         let mut name = [0u16; 64];
         let n = GetClassNameW(front, &mut name) as usize;
@@ -326,20 +342,24 @@ fn fullscreen_in_front() -> bool {
             "FloatHost",
         ];
         if shell.contains(&name.as_str()) {
-            return false;
+            return None;
         }
         let mut r = RECT::default();
         if GetWindowRect(front, &mut r).is_err() {
-            return false;
+            return None;
         }
         let m = monitor().0;
         // Ordinary windows can be as big as the screen too, or a little bigger. They have
         // a title bar, which games leave out, so only an exact fit counts for those.
         let style = GetWindowLongW(front, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 == WS_CAPTION.0 {
-            return r == m && !IsZoomed(front).as_bool();
-        }
-        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        let covers = if style & WS_CAPTION.0 == WS_CAPTION.0 {
+            r == m && !IsZoomed(front).as_bool()
+        } else {
+            r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+        };
+        let mut pid = 0;
+        GetWindowThreadProcessId(front, Some(&mut pid));
+        covers.then_some(pid)
     }
 }
 
@@ -415,6 +435,50 @@ impl App {
         }
     }
 
+    /// Count frames while someone wants to see them, and stop straight after.
+    fn follow_fps(&mut self) {
+        let want = self.game_pid.filter(|_| self.model.wants_fps());
+        if want == self.fps_for {
+            return;
+        }
+        self.fps_for = want;
+        self.fps = None;
+        self.model.fps = None;
+        self.fps = want.and_then(|pid| fps::Reader::start(pid).ok());
+        if self.fps.is_some() {
+            self.after(Timer::Fps, 1000);
+        } else {
+            self.cancel(Timer::Fps);
+        }
+    }
+
+    /// Without a reading there is no counter. That also keeps it off fullscreen videos,
+    /// which another part of the browser draws.
+    fn show_counter(&mut self) {
+        let had = self.counter.is_some();
+        let on = self.model.game && self.model.settings.fps;
+        match self.model.fps.filter(|_| on) {
+            Some(fps) => {
+                if self.counter.is_none() {
+                    self.counter = Counter::new().ok();
+                }
+                let s = &self.model.settings;
+                let (corner, theme, by) = (s.corner, s.theme, SHIFTS[self.shift]);
+                if let Some(c) = &mut self.counter {
+                    let _ = c.show(fps, monitor(), corner, theme, by, &self.fonts);
+                }
+            }
+            None => self.counter = None,
+        }
+        if had != self.counter.is_some() && !self.shown {
+            if self.counter.is_some() && self.model.settings.shift {
+                self.after(Timer::Shift, SHIFT_MS);
+            } else {
+                self.cancel(Timer::Shift);
+            }
+        }
+    }
+
     fn draw(&mut self, tick: bool) -> Result<()> {
         let Some(render) = &mut self.render else { return Ok(()) };
         let plan = self.model.plan();
@@ -451,6 +515,8 @@ impl App {
             }
         }
         self.follow();
+        self.follow_fps();
+        self.show_counter();
         // The graphics device can disappear, for example after a driver update.
         if self.draw(tick).is_err() {
             let _ = self.rebuild();
@@ -556,7 +622,9 @@ impl App {
         if self.model.view() == View::Hide {
             // Off the screen by now. Hiding the window lets games skip the compositor.
             self.shown = false;
-            self.cancel(Timer::Shift);
+            if self.counter.is_none() {
+                self.cancel(Timer::Shift);
+            }
             self.cancel(Timer::Quiet);
             let _ = unsafe { ShowWindow(self.host, SW_HIDE) };
         }
@@ -597,7 +665,7 @@ impl App {
         let _ = new.save();
         let (shortcut, size) = (new.shortcut != old.shortcut, new.size != old.size);
         if new.shift != old.shift {
-            if new.shift && self.shown {
+            if new.shift && (self.shown || self.counter.is_some()) {
                 self.after(Timer::Shift, SHIFT_MS);
             } else {
                 self.cancel(Timer::Shift);
@@ -932,9 +1000,9 @@ impl App {
     }
 
     fn timer(&mut self, id: usize) {
-        // Everything except the clock tick and the OLED shift runs once.
+        // Everything except the ticks and the OLED shift runs once.
         let is = |t: Timer| id == t as usize;
-        if !is(Timer::Tick) && !is(Timer::Shift) {
+        if !is(Timer::Tick) && !is(Timer::Shift) && !is(Timer::Fps) {
             let _ = unsafe { KillTimer(Some(self.host), id) };
         }
         if is(Timer::Hover) {
@@ -973,6 +1041,16 @@ impl App {
         } else if is(Timer::Shift) {
             self.shift = (self.shift + 1) % SHIFTS.len();
             self.place();
+            self.show_counter();
+        } else if is(Timer::Fps) {
+            let new = self.fps.as_ref().and_then(fps::Reader::latest);
+            if new != self.model.fps {
+                self.model.fps = new;
+                self.show_counter();
+                if self.model.view() == View::Full {
+                    self.refresh();
+                }
+            }
         } else if is(Timer::Tick) {
             self.update(true);
         } else if is(Timer::Rest) {
@@ -987,8 +1065,15 @@ impl App {
     }
 
     fn check_game(&mut self) {
-        let game = fullscreen_in_front();
-        if game != self.model.game {
+        let pid = game_in_front();
+        let (game, other) = (pid.is_some(), pid != self.game_pid);
+        self.game_pid = pid;
+        if game == self.model.game {
+            if other {
+                // Straight from one game to another.
+                self.refresh();
+            }
+        } else {
             self.model.game = game;
             self.model.event = None;
             for t in [Timer::Hover, Timer::Leave, Timer::Event] {

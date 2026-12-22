@@ -32,9 +32,12 @@ features = [
     "Win32_Globalization",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_Etw",
     "Win32_System_LibraryLoader",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Memory",
@@ -45,6 +48,7 @@ features = [
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT",
     "Win32_System_WindowsProgramming",
@@ -64,7 +68,7 @@ doc = false
 
 [dev-dependencies.windows]
 version = "0.101.0"
-features = ["Media_Core", "Media_Playback"]
+features = ["Media_Core", "Media_Playback", "Win32_Graphics_OpenGL"]
 
 [[example]]
 name = "probe"
