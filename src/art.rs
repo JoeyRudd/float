@@ -11,7 +11,8 @@ pub const SIDE: u32 = 224;
 pub struct Art {
     /// `SIDE` x `SIDE`, premultiplied BGRA.
     pub pixels: Vec<u8>,
-    pub accent: u32,
+    /// For the dark themes, then for the light one.
+    pub accent: Option<[u32; 2]>,
 }
 
 /// Decode an image, cropping the longer side so it fills a square.
@@ -51,11 +52,9 @@ pub fn decode(from: &IStream) -> Result<Art> {
     }
 }
 
-/// Used when the art has no colour to speak of, or there is no art.
-pub const PLAIN: u32 = 0xe6e5e2;
-
-/// The most prominent vivid colour, lightened until it reads clearly on black.
-pub fn accent(bgra: &[u8]) -> u32 {
+/// The most prominent vivid colour, lightened until it reads clearly on black, and
+/// darkened until it does on white. `None` when there is no colour to speak of.
+pub fn accent(bgra: &[u8]) -> Option<[u32; 2]> {
     const HUES: usize = 24;
     let mut sums = [[0.0f32; 4]; HUES];
     let mut count = 0.0;
@@ -81,17 +80,22 @@ pub fn accent(bgra: &[u8]) -> u32 {
     }
     let best = sums.iter().max_by(|a, b| a[3].total_cmp(&b[3])).unwrap();
     if best[3] < count * 0.004 {
-        return PLAIN;
+        return None;
     }
-    let mut c = [best[0], best[1], best[2]].map(|v| v / best[3]);
+    let c = [best[0], best[1], best[2]].map(|v| v / best[3]);
     let light = |c: &[f32; 3]| {
         let l = c.map(|v| v.powf(2.2));
         0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]
     };
-    while light(&c) < 0.25 {
-        c = c.map(|v| v + (1.0 - v) * 0.06);
+    let (mut on_dark, mut on_light) = (c, c);
+    while light(&on_dark) < 0.25 {
+        on_dark = on_dark.map(|v| v + (1.0 - v) * 0.06);
     }
-    c.iter().fold(0, |rgb, v| rgb << 8 | (v * 255.0).round() as u32)
+    while light(&on_light) > 0.15 {
+        on_light = on_light.map(|v| v * 0.95);
+    }
+    let pack = |c: [f32; 3]| c.iter().fold(0, |rgb, v| rgb << 8 | (v * 255.0).round() as u32);
+    Some([pack(on_dark), pack(on_light)])
 }
 
 #[cfg(test)]
@@ -106,19 +110,26 @@ mod tests {
     fn picks_the_vivid_colour_over_a_bigger_grey_area() {
         let mut px = flat(0x222222, 900);
         px.extend(flat(0xd8c15a, 100));
-        assert_eq!(accent(&px), 0xd8c15a);
+        assert_eq!(accent(&px).unwrap()[0], 0xd8c15a);
     }
 
     #[test]
-    fn grey_art_gets_the_plain_accent() {
-        assert_eq!(accent(&flat(0x808080, 500)), PLAIN);
-        assert_eq!(accent(&flat(0x000000, 500)), PLAIN);
+    fn grey_art_has_no_accent() {
+        assert_eq!(accent(&flat(0x808080, 500)), None);
+        assert_eq!(accent(&flat(0x000000, 500)), None);
     }
 
     #[test]
     fn dark_colours_are_lightened_but_keep_their_hue() {
-        let c = accent(&flat(0x100060, 500));
+        let c = accent(&flat(0x100060, 500)).unwrap()[0];
         let [r, g, b] = [c >> 16 & 255, c >> 8 & 255, c & 255];
         assert!(b > r && b > g && r + g + b > 300, "{c:06x}");
+    }
+
+    #[test]
+    fn light_theme_gets_a_darker_accent() {
+        let [_, c] = accent(&flat(0xd8c15a, 500)).unwrap();
+        let [r, g, b] = [c >> 16 & 255, c >> 8 & 255, c & 255];
+        assert!(r > g && g > b && r < 0xa0, "{c:06x}");
     }
 }

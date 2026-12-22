@@ -1,11 +1,18 @@
 //! Shape geometry and hit areas, in the prototype's pixels at 100% scale.
 
-/// The prototype draws on a 1280-wide desktop. The window covers x = 320..960 of it.
-const ORIGIN: f64 = 320.0;
-pub const WIN_W: f64 = 640.0;
+use crate::settings::Bubble;
+
+/// The prototype draws on a 1280-wide desktop. The window covers x = 290..990 of it.
+const ORIGIN: f64 = 290.0;
+pub const WIN_W: f64 = 700.0;
 pub const WIN_H: f64 = 132.0;
 /// Strip along the top edge of the screen that brings a hidden notch back.
-pub const EDGE: Rect = Rect { l: 220.0, t: 0.0, w: 200.0, h: 6.0, r: 0.0 };
+pub const EDGE: Rect = Rect { l: 250.0, t: 0.0, w: 200.0, h: 6.0, r: 0.0 };
+/// Where a file being dragged counts as over the notch. It is wider than any resting
+/// notch, so the notch can change shape under the pointer without letting go of it.
+pub const CATCH: Rect = Rect { l: 170.0, t: 0.0, w: 360.0, h: 84.0, r: 0.0 };
+/// Main shape, two extras, then the held file.
+pub const SHAPES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -38,6 +45,18 @@ pub enum View {
     Volume,
     Mic,
     File,
+    /// Only a held file.
+    Held,
+    /// The timer ran out.
+    Done,
+}
+
+/// Small shapes that join the resting notch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Extras {
+    pub timer: bool,
+    /// A file is being held.
+    pub file: bool,
 }
 
 /// What is drawn inside a shape.
@@ -53,8 +72,11 @@ pub enum Content {
     File,
     SideTimer,
     Output,
-    BubbleClock,
-    BubbleLoad,
+    Bubble(Bubble),
+    /// A held file, beside the resting notch and beside the open one.
+    Held,
+    HeldOpen,
+    Done,
 }
 
 impl Content {
@@ -66,50 +88,84 @@ impl Content {
             Content::Play => (216.0, 36.0),
             Content::Full => (472.0, 112.0),
             Content::Volume => (248.0, 36.0),
-            Content::Mic => (132.0, 36.0),
+            Content::Mic | Content::Done => (132.0, 36.0),
             Content::File => (264.0, 72.0),
             Content::SideTimer => (64.0, 36.0),
-            Content::Output => (36.0, 36.0),
-            Content::BubbleClock | Content::BubbleLoad => (132.0, 52.0),
+            Content::Output | Content::Held => (36.0, 36.0),
+            Content::Bubble(_) => (132.0, 52.0),
+            Content::HeldOpen => (52.0, 52.0),
         }
     }
 }
 
-/// Main shape first, then the two extras. Unused extras wait behind the main shape.
-pub fn shapes(view: View, side_timer: bool) -> [Rect; 3] {
-    let tucked = g(628.0, 24.0, 24.0, 12.0, 14.0);
-    let gone = Rect { t: -44.0, ..tucked };
-    let pill = |l, w| g(l, w, 36.0, 18.0, 8.0);
+/// Unused shapes wait behind the main one.
+const TUCKED: Rect = g(628.0, 24.0, 24.0, 12.0, 14.0);
+
+/// A centred row of pills, 6 px apart. A width of zero leaves that shape out.
+fn row(widths: [f64; SHAPES]) -> [Rect; SHAPES] {
+    let used = widths.iter().filter(|w| **w > 0.0);
+    let total = used.clone().sum::<f64>() + 6.0 * (used.count() - 1) as f64;
+    let mut l = 640.0 - total / 2.0;
+    widths.map(|w| {
+        if w == 0.0 {
+            return TUCKED;
+        }
+        let r = g(l, w, 36.0, 18.0, 8.0);
+        l += w + 6.0;
+        r
+    })
+}
+
+/// Main shape first, then the extras. The held file is always last.
+pub fn shapes(view: View, extras: Extras) -> [Rect; SHAPES] {
+    let file = if extras.file { 36.0 } else { 0.0 };
     match view {
-        View::Hide => [g(606.0, 68.0, 36.0, 18.0, -44.0), gone, gone],
-        View::Clock => [pill(606.0, 68.0), tucked, tucked],
-        View::Load => [pill(542.0, 196.0), tucked, tucked],
-        View::Timer => [pill(604.0, 72.0), tucked, tucked],
-        View::Play if side_timer => [pill(497.0, 216.0), pill(719.0, 64.0), tucked],
-        View::Play => [pill(532.0, 216.0), tucked, tucked],
-        View::Full => [
-            g(334.0, 472.0, 112.0, 24.0, 8.0),
-            g(814.0, 132.0, 52.0, 20.0, 8.0),
-            g(814.0, 132.0, 52.0, 20.0, 68.0),
-        ],
-        View::Volume => [pill(495.0, 248.0), pill(749.0, 36.0), tucked],
-        View::Mic => [pill(574.0, 132.0), tucked, tucked],
-        View::File => [g(508.0, 264.0, 72.0, 24.0, 8.0), tucked, tucked],
+        View::Hide => {
+            let gone = Rect { t: -44.0, ..TUCKED };
+            [g(606.0, 68.0, 36.0, 18.0, -44.0), gone, gone, gone]
+        }
+        View::Clock => row([68.0, 0.0, 0.0, file]),
+        View::Load => row([196.0, 0.0, 0.0, file]),
+        View::Timer => row([72.0, 0.0, 0.0, file]),
+        View::Play => row([216.0, if extras.timer { 64.0 } else { 0.0 }, 0.0, file]),
+        View::Held => row([36.0, 0.0, 0.0, 0.0]),
+        View::Volume => row([248.0, 36.0, 0.0, 0.0]),
+        View::Mic | View::Done => row([132.0, 0.0, 0.0, 0.0]),
+        View::File => [g(508.0, 264.0, 72.0, 24.0, 8.0), TUCKED, TUCKED, TUCKED],
+        View::Full => {
+            // The held file makes the group 60 px wider, so the rest moves over by half.
+            let by = if extras.file { -30.0 } else { 0.0 };
+            [
+                g(334.0 + by, 472.0, 112.0, 24.0, 8.0),
+                g(814.0 + by, 132.0, 52.0, 20.0, 8.0),
+                g(814.0 + by, 132.0, 52.0, 20.0, 68.0),
+                if extras.file { g(954.0 + by, 52.0, 52.0, 20.0, 8.0) } else { TUCKED },
+            ]
+        }
     }
 }
 
-pub fn contents(view: View, side_timer: bool) -> [Option<Content>; 3] {
+pub fn contents(view: View, extras: Extras, bubbles: [Bubble; 2]) -> [Option<Content>; SHAPES] {
     use Content as C;
+    let file = extras.file.then_some(C::Held);
     match view {
         // A hidden notch keeps the clock on it while it slides away.
-        View::Hide | View::Clock => [Some(C::Clock), None, None],
-        View::Load => [Some(C::Load), None, None],
-        View::Timer => [Some(C::Timer), None, None],
-        View::Play => [Some(C::Play), side_timer.then_some(C::SideTimer), None],
-        View::Full => [Some(C::Full), Some(C::BubbleClock), Some(C::BubbleLoad)],
-        View::Volume => [Some(C::Volume), Some(C::Output), None],
-        View::Mic => [Some(C::Mic), None, None],
-        View::File => [Some(C::File), None, None],
+        View::Hide => [Some(C::Clock), None, None, None],
+        View::Clock => [Some(C::Clock), None, None, file],
+        View::Load => [Some(C::Load), None, None, file],
+        View::Timer => [Some(C::Timer), None, None, file],
+        View::Play => [Some(C::Play), extras.timer.then_some(C::SideTimer), None, file],
+        View::Held => [Some(C::Held), None, None, None],
+        View::Full => [
+            Some(C::Full),
+            Some(C::Bubble(bubbles[0])),
+            Some(C::Bubble(bubbles[1])),
+            extras.file.then_some(C::HeldOpen),
+        ],
+        View::Volume => [Some(C::Volume), Some(C::Output), None, None],
+        View::Mic => [Some(C::Mic), None, None, None],
+        View::File => [Some(C::File), None, None, None],
+        View::Done => [Some(C::Done), None, None, None],
     }
 }
 
@@ -130,6 +186,11 @@ pub enum Hit {
     Volume(f64),
     Mic,
     Output,
+    Bubble(Bubble),
+    /// The held file.
+    File,
+    /// The message that the timer ran out.
+    Done,
 }
 
 const fn local(l: f64, t: f64, w: f64, h: f64) -> Rect {
@@ -160,37 +221,59 @@ pub fn along(bar: Rect, x: f64) -> f64 {
     ((x - bar.l) / bar.w).clamp(0.0, 1.0)
 }
 
-/// Which control is at a point in window coordinates.
-pub fn hit(view: View, side_timer: bool, length: f64, x: f64, y: f64) -> Option<Hit> {
-    let s = shapes(view, side_timer);
-    if view == View::Hide {
-        return EDGE.contains(x, y).then_some(Hit::Open);
+/// Everything that decides where things are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    pub view: View,
+    pub extras: Extras,
+    pub bubbles: [Bubble; 2],
+    /// Length of the song in seconds, or zero.
+    pub length: f64,
+}
+
+impl Plan {
+    pub fn shapes(&self) -> [Rect; SHAPES] {
+        shapes(self.view, self.extras)
     }
-    if s[0].contains(x, y) {
-        let (x, y) = (x - s[0].l, y - s[0].t);
-        return match view {
-            View::Full => BUTTONS
+
+    pub fn contents(&self) -> [Option<Content>; SHAPES] {
+        contents(self.view, self.extras, self.bubbles)
+    }
+
+    /// Which control is at a point in window coordinates.
+    pub fn hit(&self, x: f64, y: f64) -> Option<Hit> {
+        if self.view == View::Hide {
+            return EDGE.contains(x, y).then_some(Hit::Open);
+        }
+        let mut at = self.shapes().into_iter().zip(self.contents());
+        let (r, content) = at.find(|(r, c)| c.is_some() && r.contains(x, y))?;
+        let (x, y) = (x - r.l, y - r.t);
+        match content? {
+            Content::Full => BUTTONS
                 .iter()
                 .find(|(_, r)| r.contains(x, y))
                 .map(|(b, _)| Hit::Button(*b))
                 .or_else(|| {
-                    let bar = seek_bar(length);
-                    (length > 0.0 && bar.contains(x, y)).then(|| Hit::Seek(along(bar, x)))
+                    let bar = seek_bar(self.length);
+                    (self.length > 0.0 && bar.contains(x, y)).then(|| Hit::Seek(along(bar, x)))
                 }),
-            View::Volume => VOLUME.contains(x, y).then(|| Hit::Volume(along(VOLUME, x))),
-            View::Mic => Some(Hit::Mic),
-            View::File => None,
-            _ => Some(Hit::Open),
-        };
+            Content::Volume => VOLUME.contains(x, y).then(|| Hit::Volume(along(VOLUME, x))),
+            Content::Mic => Some(Hit::Mic),
+            Content::Output => Some(Hit::Output),
+            Content::Bubble(b @ (Bubble::Timer | Bubble::Mic)) => Some(Hit::Bubble(b)),
+            Content::Bubble(_) | Content::SideTimer => None,
+            Content::File | Content::Held | Content::HeldOpen => Some(Hit::File),
+            Content::Done => Some(Hit::Done),
+            Content::Clock | Content::Load | Content::Timer | Content::Play => Some(Hit::Open),
+        }
     }
-    (view == View::Volume && s[1].contains(x, y)).then_some(Hit::Output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALL: [View; 9] = [
+    const ALL: [View; 11] = [
         View::Hide,
         View::Clock,
         View::Load,
@@ -200,30 +283,66 @@ mod tests {
         View::Volume,
         View::Mic,
         View::File,
+        View::Held,
+        View::Done,
     ];
 
+    fn plan(view: View) -> Plan {
+        Plan {
+            view,
+            extras: Extras::default(),
+            bubbles: [Bubble::Clock, Bubble::Timer],
+            length: 221.0,
+        }
+    }
+
+    fn every() -> impl Iterator<Item = Plan> {
+        let some = [(false, false), (true, false), (false, true), (true, true)];
+        ALL.into_iter().flat_map(move |v| {
+            some.map(|(timer, file)| Plan { extras: Extras { timer, file }, ..plan(v) })
+        })
+    }
+
     #[test]
-    fn every_group_is_centred() {
-        for v in ALL {
-            for timer in [false, true] {
-                let (s, c) = (shapes(v, timer), contents(v, timer));
-                let used = || s.iter().zip(&c).filter(|(_, c)| c.is_some()).map(|(s, _)| s);
-                let l = used().map(|r| r.l).fold(f64::MAX, f64::min);
-                let r = used().map(|r| r.l + r.w).fold(0.0, f64::max);
-                assert_eq!((l + r) / 2.0, WIN_W / 2.0, "{v:?} timer {timer}");
-            }
+    fn every_group_is_centred_and_fits() {
+        for p in every() {
+            let (s, c) = (p.shapes(), p.contents());
+            let used = || s.iter().zip(&c).filter(|(_, c)| c.is_some()).map(|(s, _)| s);
+            let l = used().map(|r| r.l).fold(f64::MAX, f64::min);
+            let r = used().map(|r| r.l + r.w).fold(0.0, f64::max);
+            assert_eq!((l + r) / 2.0, WIN_W / 2.0, "{p:?}");
+            assert!(l >= 4.0, "{p:?}");
         }
     }
 
     #[test]
     fn content_fills_its_shape() {
-        for v in ALL {
-            for timer in [false, true] {
-                for (s, c) in shapes(v, timer).iter().zip(contents(v, timer)) {
-                    if let Some(c) = c {
-                        assert_eq!((s.w, s.h), c.size(), "{v:?} {c:?}");
-                    }
+        for p in every() {
+            for (s, c) in p.shapes().iter().zip(p.contents()) {
+                if let Some(c) = c {
+                    assert_eq!((s.w, s.h), c.size(), "{p:?} {c:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn shapes_match_the_prototype() {
+        let at = |v, timer| shapes(v, Extras { timer, file: false }).map(|r| r.l + ORIGIN);
+        assert_eq!(at(View::Play, true)[..2], [497.0, 719.0]);
+        assert_eq!(at(View::Play, false)[0], 532.0);
+        assert_eq!(at(View::Volume, false)[..2], [495.0, 749.0]);
+        assert_eq!(at(View::Mic, false)[0], 574.0);
+        assert_eq!(at(View::Load, false)[0], 542.0);
+        assert_eq!(at(View::Full, false)[..3], [334.0, 814.0, 814.0]);
+    }
+
+    #[test]
+    fn a_dragged_file_stays_over_any_resting_notch() {
+        for p in every().filter(|p| p.view != View::Full && p.view != View::Hide) {
+            for (r, c) in p.shapes().iter().zip(p.contents()) {
+                let inside = r.l >= CATCH.l && r.l + r.w <= CATCH.l + CATCH.w;
+                assert!(c.is_none() || inside && r.t + r.h <= CATCH.h, "{p:?}");
             }
         }
     }
@@ -231,23 +350,39 @@ mod tests {
     #[test]
     fn gaps_hit_nothing() {
         // Between the open notch and its bubbles, and between the bubbles.
-        assert_eq!(hit(View::Full, false, 221.0, 490.0, 60.0), None);
-        assert_eq!(hit(View::Full, false, 221.0, 560.0, 64.0), None);
+        assert_eq!(plan(View::Full).hit(520.0, 60.0), None);
+        assert_eq!(plan(View::Full).hit(590.0, 64.0), None);
         // Between the playing pill and the timer.
-        assert_eq!(hit(View::Play, true, 221.0, 396.0, 26.0), None);
+        let p = Plan { extras: Extras { timer: true, file: false }, ..plan(View::Play) };
+        assert_eq!(p.hit(426.0, 26.0), None);
     }
 
     #[test]
     fn controls_are_where_they_are_drawn() {
-        let o = shapes(View::Full, false)[0];
-        let h = |x, y| hit(View::Full, false, 221.0, o.l + x, o.t + y);
+        let p = plan(View::Full);
+        let o = p.shapes()[0];
+        let h = |x, y| p.hit(o.l + x, o.t + y);
         assert_eq!(h(398.0, 32.0), Some(Hit::Button(Button::Toggle)));
         assert_eq!(h(293.0, 88.0), Some(Hit::Seek(0.5)));
         assert_eq!(h(50.0, 50.0), None);
+        // The clock does nothing, the timer below it does.
+        assert_eq!(p.hit(590.0, 30.0), None);
+        assert_eq!(p.hit(590.0, 90.0), Some(Hit::Bubble(Bubble::Timer)));
         // No seeking when the length is unknown.
-        assert_eq!(hit(View::Full, false, 0.0, o.l + 293.0, o.t + 88.0), None);
-        assert_eq!(hit(View::Play, false, 221.0, 320.0, 20.0), Some(Hit::Open));
-        assert_eq!(hit(View::Hide, false, 221.0, 320.0, 2.0), Some(Hit::Open));
-        assert_eq!(hit(View::Hide, false, 221.0, 320.0, 20.0), None);
+        assert_eq!(Plan { length: 0.0, ..p }.hit(o.l + 293.0, o.t + 88.0), None);
+        assert_eq!(plan(View::Play).hit(350.0, 20.0), Some(Hit::Open));
+        assert_eq!(plan(View::Hide).hit(350.0, 2.0), Some(Hit::Open));
+        assert_eq!(plan(View::Hide).hit(350.0, 20.0), None);
+    }
+
+    #[test]
+    fn a_held_file_can_be_picked_up() {
+        let file = Extras { timer: false, file: true };
+        for v in [View::Play, View::Clock, View::Full] {
+            let p = Plan { extras: file, ..plan(v) };
+            let r = p.shapes()[3];
+            assert_eq!(p.hit(r.l + r.w / 2.0, r.t + r.h / 2.0), Some(Hit::File), "{v:?}");
+        }
+        assert_eq!(plan(View::Held).hit(350.0, 20.0), Some(Hit::File));
     }
 }

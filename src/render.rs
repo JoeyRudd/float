@@ -1,4 +1,4 @@
-//! The DirectComposition side: three rounded shapes whose edges, contents and
+//! The DirectComposition side: four rounded shapes whose edges, contents and
 //! fades are all animated by the Windows compositor.
 
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
@@ -12,17 +12,14 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
 
-use crate::art::PLAIN;
-use crate::draw::{Canvas, Fonts, NOTCH, Pointer, color};
-use crate::layout::{Content, Rect, View, WIN_H, WIN_W, shapes};
+use crate::draw::{Canvas, Fonts, Pointer, color};
+use crate::layout::{Content, Rect, SHAPES, WIN_H, WIN_W};
 use crate::model::Model;
 use crate::motion::{EASE, MOVE, Segment, Track, bar_cycle};
+use crate::settings::{Bubble, Motion, Theme};
 
-const FADE_OUT: f64 = 0.08;
 const FADE_IN: f64 = 0.16;
 const QUIET: f64 = 0.55;
-/// The 1 px outline: white at 9%, premultiplied.
-const EDGE: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.09, g: 0.09, b: 0.09, a: 0.09 };
 /// Playing bars: left edge, height, and how far into the cycle each one starts.
 const BARS: [(f64, f64, f64); 3] = [(190.0, 8.0, 0.1), (194.0, 14.0, 0.5), (198.0, 10.0, 0.3)];
 
@@ -54,13 +51,18 @@ pub struct Renderer {
     _root: IDCompositionVisual2,
     shapes: Vec<Shape>,
     scale: f64,
-    pub animate: bool,
+    edge: IDCompositionSurface,
+    body: IDCompositionSurface,
+    /// The theme `edge` and `body` were last filled for.
+    theme: Theme,
+    /// False when Windows itself is set to show no animations.
+    animate: bool,
 }
 
 /// What to show, and the pointer state that affects how it is drawn.
 pub struct Scene<'a> {
-    pub rects: [Rect; 3],
-    pub contents: [Option<Content>; 3],
+    pub rects: [Rect; SHAPES],
+    pub contents: [Option<Content>; SHAPES],
     pub model: &'a Model,
     pub pointer: Pointer,
     /// Only a second has passed, so only redraw what counts time.
@@ -68,7 +70,15 @@ pub struct Scene<'a> {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, scale: f64, animate: bool, driver: D3D_DRIVER_TYPE) -> Result<Self> {
+    /// `rest` is where the shapes start out.
+    pub fn new(
+        hwnd: HWND,
+        scale: f64,
+        animate: bool,
+        driver: D3D_DRIVER_TYPE,
+        rest: [Rect; SHAPES],
+        theme: Theme,
+    ) -> Result<Self> {
         unsafe {
             let mut d3d = None;
             D3D11CreateDevice(
@@ -90,9 +100,8 @@ impl Renderer {
             let target = device.CreateTargetForHwnd(hwnd, true)?;
             let root = device.CreateVisual()?;
             target.SetRoot(&root)?;
-            let edge = fill(&device, EDGE)?;
-            let body = fill(&device, color(NOTCH))?;
-            let rest = shapes(View::Hide, false);
+            let (edge, body) = (surface(&device, 8, 8)?, surface(&device, 8, 8)?);
+            paint_theme(&edge, &body, theme)?;
             // The main shape is in front, so add the others first.
             let mut made = Vec::new();
             for r in rest.iter().rev() {
@@ -100,19 +109,37 @@ impl Renderer {
             }
             made.reverse();
             device.Commit()?;
-            Ok(Self { device, _target: target, _root: root, shapes: made, scale, animate })
+            Ok(Self {
+                device,
+                _target: target,
+                _root: root,
+                shapes: made,
+                scale,
+                edge,
+                body,
+                theme,
+                animate,
+            })
         }
     }
 
     /// Move to a scene and redraw what it shows.
     pub fn show(&mut self, scene: &Scene, fonts: &Fonts, now: f64) -> Result<()> {
-        let time = |t: f64| if self.animate { t } else { 0.0 };
+        let settings = &scene.model.settings;
+        let motion = if self.animate { settings.motion } else { Motion::Off };
+        let time = |t: f64| if motion == Motion::Off { 0.0 } else { t };
+        let (glide, fade_out) =
+            if motion == Motion::Fast { (0.2, 0.03) } else { (time(0.4), time(0.08)) };
+        if self.theme != settings.theme {
+            self.theme = settings.theme;
+            paint_theme(&self.edge, &self.body, self.theme)?;
+        }
         let (d, scale) = (&self.device, self.scale);
         for (i, s) in self.shapes.iter_mut().enumerate() {
             if s.target != scene.rects[i] {
                 s.target = scene.rects[i];
                 for (side, to) in s.sides.iter_mut().zip(edges(s.target, scale)) {
-                    side.retarget(to, now, 0.0, time(0.4), MOVE);
+                    side.retarget(to, now, 0.0, glide, MOVE);
                 }
                 s.place(d, scale)?;
             }
@@ -124,7 +151,7 @@ impl Renderer {
             }
             let had = s.layer.as_ref().map(|l| l.content);
             if had != scene.contents[i] {
-                s.swap(d, scene.contents[i], scale, now, time(FADE_OUT), time(FADE_IN))?;
+                s.swap(d, scene.contents[i], scale, now, fade_out, time(FADE_IN))?;
             }
             if let Some(l) = &mut s.layer
                 && (had != Some(l.content) || !scene.tick || counts(l.content))
@@ -134,13 +161,8 @@ impl Renderer {
             if let Some(l) = &mut s.layer
                 && l.content == Content::Play
             {
-                let moving = self.animate && scene.model.playing() && !scene.model.quiet;
-                l.set_bars(
-                    d,
-                    scene.model.song.as_ref().map_or(PLAIN, |s| s.accent()),
-                    scale,
-                    moving,
-                )?;
+                let moving = motion != Motion::Off && scene.model.playing() && !scene.model.quiet;
+                l.set_bars(d, scene.model.accent(), scale, moving)?;
             }
         }
         unsafe { self.device.Commit() }
@@ -158,7 +180,10 @@ impl Renderer {
 }
 
 fn counts(c: Content) -> bool {
-    matches!(c, Content::Full | Content::Timer | Content::SideTimer)
+    matches!(
+        c,
+        Content::Full | Content::Timer | Content::SideTimer | Content::Bubble(Bubble::Timer)
+    )
 }
 
 fn edges(r: Rect, k: f64) -> [f64; 5] {
@@ -196,13 +221,30 @@ fn surface(d: &IDCompositionDesktopDevice, w: u32, h: u32) -> Result<IDCompositi
 /// A small one-colour surface, stretched to cover the whole window.
 fn fill(d: &IDCompositionDesktopDevice, c: D2D1_COLOR_F) -> Result<IDCompositionSurface> {
     let s = surface(d, 8, 8)?;
+    flood(&s, c)?;
+    Ok(s)
+}
+
+fn flood(s: &IDCompositionSurface, c: D2D1_COLOR_F) -> Result<()> {
     unsafe {
         let mut at = POINT::default();
         let dc: ID2D1DeviceContext = s.BeginDraw(None, &mut at)?;
         dc.Clear(Some(&c));
-        s.EndDraw()?;
+        s.EndDraw()
     }
-    Ok(s)
+}
+
+fn paint_theme(
+    edge: &IDCompositionSurface,
+    body: &IDCompositionSurface,
+    theme: Theme,
+) -> Result<()> {
+    let look = theme.palette();
+    let (light, a) = look.edge;
+    // Premultiplied.
+    let c = light * a;
+    flood(edge, D2D1_COLOR_F { r: c, g: c, b: c, a })?;
+    flood(body, color(look.notch))
 }
 
 impl Shape {
@@ -371,7 +413,8 @@ impl Layer {
                 m31: at.x as f32,
                 m32: at.y as f32,
             };
-            let drawn = Canvas { dc: &dc, fonts, base }.draw(
+            let look = scene.model.settings.theme.palette();
+            let drawn = Canvas { dc: &dc, fonts, base, look }.draw(
                 self.content,
                 scene.model,
                 now,

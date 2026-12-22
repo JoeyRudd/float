@@ -3,21 +3,29 @@
 //!     cargo build --release
 //!     cargo run --release --example probe -- check     # motion, clicks, game shortcut
 //!     cargo run --release --example probe -- live      # music, volume and mic
-//!     cargo run --release --example probe -- measure   # RAM and CPU, about 50 s
+//!     cargo run --release --example probe -- settings  # the settings window
+//!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
+//!     cargo run --release --example probe -- measure   # RAM and CPU, about 70 s
 //!     cargo run --release --example probe -- shots DIR # one .bmp per state
 //!
 //! `check` moves the pointer and shows a fullscreen window for a few seconds.
+//! `settings` presses keys and `files` drags with the real pointer.
+//!
+//! Float runs with its own settings file here, so yours is left alone.
 
+mod dragging;
 mod music;
 
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use float::app::*;
-use float::layout::{Rect, View, WIN_H, WIN_W, shapes};
+use float::layout::{Extras, Rect, SHAPES, View, WIN_H, WIN_W};
 use float::motion::MOVE;
+use float::settings::*;
 use music::{Music, SONGS};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -51,6 +59,18 @@ struct Float {
     k: f64,
 }
 
+fn shapes(view: View, timer: bool) -> [Rect; SHAPES] {
+    float::layout::shapes(view, Extras { timer, file: false })
+}
+
+fn settings_file() -> PathBuf {
+    std::env::temp_dir().join("float-probe-settings.txt")
+}
+
+fn saved() -> Settings {
+    Settings::from_text(&std::fs::read_to_string(settings_file()).unwrap_or_default())
+}
+
 impl Drop for Float {
     fn drop(&mut self) {
         self.command(CMD_QUIT);
@@ -82,6 +102,16 @@ fn pump() {
 
 impl Float {
     fn start() -> Self {
+        Self::with(&Settings::default())
+    }
+
+    fn with(settings: &Settings) -> Self {
+        std::fs::write(settings_file(), settings.to_text()).unwrap();
+        Self::again()
+    }
+
+    /// Start with the settings the last run left behind.
+    fn again() -> Self {
         let music = Music::start().expect("stand-in music app");
         wait(500);
         assert!(
@@ -94,7 +124,10 @@ impl Float {
         );
         let exe = std::env::current_exe().unwrap();
         let exe = exe.parent().unwrap().parent().unwrap().join("float.exe");
-        let mut child = Command::new(&exe).spawn().expect("build float.exe first");
+        let mut child = Command::new(&exe)
+            .env("FLOAT_SETTINGS", settings_file())
+            .spawn()
+            .expect("build float.exe first");
         for _ in 0..100 {
             wait(50);
             unsafe {
@@ -104,7 +137,7 @@ impl Float {
                 {
                     let mut r = RECT::default();
                     GetWindowRect(host, &mut r).unwrap();
-                    let k = GetDpiForWindow(host) as f64 / 96.0;
+                    let k = (r.right - r.left) as f64 / WIN_W;
                     wait(700);
                     return Self { music, child, host, input, x: r.left, y: r.top, k };
                 }
@@ -242,7 +275,7 @@ impl Report {
 }
 
 fn open_now(f: &Float) -> bool {
-    f.under(100.0, 90.0) == f.input
+    f.under(130.0, 90.0) == f.input
 }
 
 fn check() -> bool {
@@ -295,7 +328,7 @@ fn check() -> bool {
 
     // Gaps, asked of Windows itself.
     r.line(open_now(&f), "open notch takes clicks", String::new());
-    let gaps = [(490.0, 60.0), (560.0, 64.0), (320.0, 126.0), (8.0, 60.0), (320.0, 3.0)];
+    let gaps = [(520.0, 60.0), (590.0, 64.0), (350.0, 126.0), (38.0, 60.0), (350.0, 3.0)];
     let through = gaps.iter().filter(|(x, y)| f.under(*x, *y) == back).count();
     r.line(
         through == gaps.len(),
@@ -303,8 +336,8 @@ fn check() -> bool {
         format!("{through} of {}", gaps.len()),
     );
     let clicks = CLICKS.load(SeqCst);
-    if f.under(490.0, 60.0) == back {
-        point_at(f.screen(490.0, 60.0));
+    if f.under(520.0, 60.0) == back {
+        point_at(f.screen(520.0, 60.0));
         wait(30);
         real_click();
         wait(100);
@@ -313,7 +346,7 @@ fn check() -> bool {
     r.line(got == 1, "a real click in the gap lands behind", format!("{got} click"));
 
     // Hover. The pointer was in a gap, so the notch is still open: close it first.
-    point_at(f.screen(320.0, 60.0));
+    point_at(f.screen(350.0, 60.0));
     wait(100);
     point_at(POINT { x: width / 2, y: height - 200 });
     let gone = Instant::now();
@@ -327,7 +360,7 @@ fn check() -> bool {
         format!("{ms} ms, design 260"),
     );
     wait(600);
-    point_at(f.screen(320.0, 20.0));
+    point_at(f.screen(350.0, 20.0));
     let over = Instant::now();
     while !open_now(&f) && over.elapsed().as_millis() < 1500 {
         wait(2);
@@ -352,7 +385,7 @@ fn check() -> bool {
     unsafe {
         let _ = SetForegroundWindow(game);
     }
-    if unsafe { GetForegroundWindow() } != game && f.under(320.0, 400.0) == game {
+    if unsafe { GetForegroundWindow() } != game && f.under(350.0, 400.0) == game {
         real_click();
     }
     wait(1900);
@@ -360,7 +393,7 @@ fn check() -> bool {
     r.line(front(), "stand-in game has focus", String::new());
     if front() {
         let hidden =
-            || !unsafe { IsWindowVisible(f.host) }.as_bool() && f.under(320.0, 3.0) == game;
+            || !unsafe { IsWindowVisible(f.host) }.as_bool() && f.under(350.0, 3.0) == game;
         r.line(hidden(), "nothing shows over the game", String::new());
         send(&[key(0x38, false), key(0x29, false), key(0x29, true), key(0x38, true)]);
         wait(700);
@@ -479,6 +512,282 @@ fn live() -> bool {
     r.0
 }
 
+/// The settings window, in the prototype's pixels.
+struct Window(HWND);
+
+impl Window {
+    fn open(f: &Float) -> Self {
+        // Windows only lets an app come forward if the one in front agrees.
+        let _ = unsafe { AllowSetForegroundWindow(f.child.id()) };
+        f.command(CMD_SETTINGS);
+        wait(700);
+        Self(unsafe { FindWindowW(SETTINGS_CLASS, None) }.expect("settings window"))
+    }
+
+    fn k(&self) -> f64 {
+        unsafe { GetDpiForWindow(self.0) as f64 / 96.0 }
+    }
+
+    fn click(&self, x: f64, y: f64) {
+        let at = LPARAM(((y * self.k()) as isize) << 16 | (x * self.k()) as isize);
+        unsafe {
+            let _ = PostMessageW(Some(self.0), WM_LBUTTONDOWN, WPARAM(1), at);
+            let _ = PostMessageW(Some(self.0), WM_LBUTTONUP, WPARAM(0), at);
+        }
+        wait(250);
+    }
+
+    /// 0 is Look, 4 is Games.
+    fn page(&self, n: usize) {
+        self.click(92.0, 76.0 + 42.0 * n as f64);
+    }
+}
+
+fn settings() -> bool {
+    let mut r = Report(true);
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    wait(200);
+    let f = Float::start();
+    let inside_open = |f: &Float| {
+        let p = f.screen(420.0, 60.0);
+        capture(p.x, p.y, 1, 1)[0]
+    };
+    let win = Window::open(&f);
+    win.click(745.0, 140.0);
+    wait(500);
+    let c = inside_open(&f);
+    r.line(c == 0xffffff && open_now(&f), "Light shows at once", format!("{c:06x}"));
+    wait(2300);
+    r.line(!open_now(&f), "the notch closes again by itself", String::new());
+    win.click(828.0, 318.0);
+    wait(600);
+    let mut size = RECT::default();
+    unsafe { GetWindowRect(f.host, &mut size).unwrap() };
+    let (got, want) = ((size.right - size.left) as f64, WIN_W * f.k * 1.15);
+    r.line((got - want).abs() < 2.0, "Large makes it bigger", format!("{got} px, wanted {want}"));
+    win.page(1);
+    win.click(828.0, 247.0);
+    win.click(815.0, 312.0);
+    win.page(2);
+    win.click(820.0, 137.0);
+    win.click(830.0, 202.0);
+    win.page(3);
+    win.click(830.0, 137.0);
+    win.click(830.0, 202.0);
+    win.page(4);
+    win.click(830.0, 137.0);
+    let want = Settings {
+        theme: Theme::Light,
+        size: Size::Large,
+        bubbles: [Bubble::Clock, Bubble::Mic],
+        idle: Idle::Load,
+        open_on: OpenOn::Click,
+        motion: Motion::Off,
+        dim: false,
+        shift: false,
+        games: false,
+        ..Settings::default()
+    };
+    r.line(saved() == want, "every page saves its choices", String::new());
+
+    // Shortcut, with real keys. 0x25 is K, 0x43 is F9, 0x1d Ctrl, 0x38 Alt.
+    let front = unsafe { GetForegroundWindow() } == win.0;
+    r.line(front, "settings has the keyboard", String::new());
+    let combo = |keys: &[u16]| {
+        let mut all: Vec<INPUT> = keys.iter().map(|k| key(*k, false)).collect();
+        all.extend(keys.iter().rev().map(|k| key(*k, true)));
+        send(&all);
+        wait(300);
+    };
+    if front {
+        win.click(790.0, 202.0);
+        combo(&[0x25]);
+        let refused = saved().shortcut == Shortcut::default();
+        combo(&[0x1d, 0x38, 0x43]);
+        let new = saved().shortcut;
+        let ok = refused && new.name() == "Ctrl + Alt + F9";
+        r.line(ok, "records a shortcut, but not a plain letter", new.name());
+        combo(&[0x1d, 0x38, 0x43]);
+        wait(300);
+        r.line(open_now(&f), "the new shortcut opens the notch", String::new());
+        f.hotkey(CLOSE);
+        wait(300);
+    }
+    let kept = saved();
+    drop(f);
+    wait(500);
+    let f = Float::again();
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(500);
+    let c = inside_open(&f);
+    r.line(c == 0xffffff && saved() == kept, "all of it survives a restart", String::new());
+    f.hotkey(CLOSE);
+    wait(300);
+
+    // That run was set to open on click, show PC load when idle and stay out of games.
+    let mut pointer = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pointer) };
+    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let away = POINT { x: width / 2, y: height - 200 };
+    let p = f.screen(350.0, 20.0);
+    // The bottom left corner of the open notch, whatever the size setting is.
+    let opened = || capture(f.screen(130.0, 90.0).x, f.screen(130.0, 90.0).y, 1, 1)[0] != BACK;
+    point_at(p);
+    wait(600);
+    let hovered = opened();
+    real_click();
+    wait(300);
+    r.line(!hovered && opened(), "opens on a click, not on hover", String::new());
+    point_at(away);
+    wait(700);
+    f.music.pause(true);
+    wait(1500);
+    let shown = unsafe { IsWindowVisible(f.host) }.as_bool();
+    r.line(shown, "PC load stays when the music stops", String::new());
+    let game = backdrop(0, 0, width, height, false);
+    let _ = unsafe { SetForegroundWindow(game) };
+    if unsafe { GetForegroundWindow() } != game && f.under(350.0, 400.0) == game {
+        real_click();
+    }
+    wait(1700);
+    let front = unsafe { GetForegroundWindow() } == game;
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(400);
+    let shut = !unsafe { IsWindowVisible(f.host) }.as_bool();
+    r.line(front && shut, "stays shut over games when told to", String::new());
+    let _ = unsafe { DestroyWindow(game) };
+    point_at(pointer);
+    wait(1200);
+
+    let win = Window::open(&f);
+    win.click(92.0, 388.0);
+    r.line(saved() == Settings::default(), "Restore defaults", String::new());
+    win.click(856.0, 20.0);
+    let gone = unsafe { FindWindowW(SETTINGS_CLASS, None) }.is_err();
+    r.line(gone, "the close button closes it", String::new());
+    let _ = unsafe { DestroyWindow(back) };
+    r.0
+}
+
+/// A real drag onto the notch and back out, then a one minute timer until it ends.
+/// Saves pictures on the way when given a folder.
+fn files(dir: Option<&String>) -> bool {
+    let mut r = Report(true);
+    let mut pointer = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pointer) };
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    let file = std::env::temp_dir().join("float-probe-brief.txt");
+    std::fs::write(&file, "Made by Float's probe. Safe to delete.").unwrap();
+    let (from, to) = (POINT { x: width / 2 - 400, y: 300 }, POINT { x: width / 2 + 200, y: 300 });
+    dragging::show(file.clone(), from, to);
+    wait(300);
+    let f = Float::with(&Settings {
+        bubbles: [Bubble::Clock, Bubble::Timer],
+        minutes: 2,
+        ..Settings::default()
+    });
+
+    let notch = |name: &str| {
+        if let Some(dir) = dir {
+            std::fs::create_dir_all(dir).unwrap();
+            let (w, h) = ((WIN_W * f.k) as i32, (WIN_H * f.k) as i32);
+            save(format!("{dir}/file-{name}.bmp"), f.x, f.y, w, h);
+        }
+    };
+
+    // Scroll over the timer bubble, then tap it.
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(600);
+    let bubble = shapes(View::Full, false)[2];
+    let at = f.screen(bubble.l + 60.0, bubble.t + 26.0);
+    let down = (-120i16 as u16 as usize) << 16;
+    let at = LPARAM((at.y as isize) << 16 | at.x as isize);
+    let _ = unsafe { PostMessageW(Some(f.input), WM_MOUSEWHEEL, WPARAM(down), at) };
+    wait(300);
+    r.line(saved().minutes == 1, "scrolling sets the timer", format!("{} min", saved().minutes));
+    f.click(bubble.l + 60.0, bubble.t + 26.0);
+    let started = Instant::now();
+    wait(300);
+    f.hotkey(CLOSE);
+    wait(700);
+    let side = shapes(View::Play, true)[1];
+    let on = |s: Rect| f.under(s.l + s.w / 2.0, s.t + s.h / 2.0) == f.input;
+    r.line(on(side), "the timer joins the song", String::new());
+
+    let glide = |a: POINT, b: POINT| {
+        for i in 0..=25 {
+            point_at(POINT { x: a.x + (b.x - a.x) * i / 25, y: a.y + (b.y - a.y) * i / 25 });
+            wait(12);
+        }
+    };
+    let middle = |p: POINT| POINT { x: p.x + 100, y: p.y + 60 };
+    let button = |flags| {
+        let mi = MOUSEINPUT { dwFlags: flags, ..Default::default() };
+        send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }]);
+        wait(120);
+    };
+    let extras = Extras { timer: true, file: true };
+    let held = float::layout::shapes(View::Play, extras)[3];
+    point_at(middle(from));
+    wait(100);
+    button(MOUSEEVENTF_LEFTDOWN);
+    glide(middle(from), f.screen(350.0, 24.0));
+    wait(400);
+    let catching = f.under(350.0, 60.0) == f.input;
+    r.line(catching, "opens up for a dragged file", String::new());
+    notch("1-over");
+    button(MOUSEEVENTF_LEFTUP);
+    point_at(middle(from));
+    wait(500);
+    notch("2-kept");
+    wait(1800);
+    notch("3-held");
+    r.line(on(held), "keeps the file beside the song", String::new());
+
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(600);
+    notch("4-open");
+    let big = float::layout::shapes(View::Full, extras)[3];
+    r.line(on(big), "the open notch shows the file too", String::new());
+    f.hotkey(CLOSE);
+    wait(600);
+    let grab = f.screen(held.l + 18.0, held.t + 18.0);
+    point_at(grab);
+    wait(400);
+    r.line(!open_now(&f), "pointing at the file doesn't open the notch", String::new());
+    button(MOUSEEVENTF_LEFTDOWN);
+    glide(grab, middle(to));
+    wait(200);
+    button(MOUSEEVENTF_LEFTUP);
+    wait(900);
+    let got = dragging::DROPPED.lock().unwrap().clone();
+    let same = got.as_deref().is_some_and(|g| g.ends_with("float-probe-brief.txt"));
+    r.line(same, "drags the file out again", String::new());
+    r.line(file.exists(), "the file itself was not moved", String::new());
+    r.line(!on(held), "then lets go of it", String::new());
+    point_at(pointer);
+
+    f.music.pause(true);
+    wait(1500);
+    notch("5-timer");
+    let done = shapes(View::Done, false)[0];
+    // Wider than the timer it replaces.
+    let ended = || f.under(done.l + 6.0, done.t + 18.0) == f.input;
+    r.line(!ended(), "still counting", String::new());
+    while !ended() && started.elapsed() < Duration::from_secs(70) {
+        wait(20);
+    }
+    let secs = started.elapsed().as_secs_f64();
+    wait(400);
+    notch("6-done");
+    r.line((59.5..61.0).contains(&secs), "says when time is up", format!("{secs:.1} s"));
+    let _ = std::fs::remove_file(file);
+    let _ = unsafe { DestroyWindow(back) };
+    r.0
+}
+
 fn measure() -> bool {
     let f = Float::start();
     let handle = unsafe {
@@ -536,7 +845,24 @@ fn measure() -> bool {
     f.hotkey(CLOSE);
     wait(1500);
     sample("hidden", false);
+    let win = Window::open(&f);
+    wait(1000);
+    sample("settings open", false);
+    win.click(856.0, 20.0);
+    wait(1500);
+    sample("hidden, settings closed", false);
     all_right
+}
+
+fn save(path: String, x: i32, y: i32, w: i32, h: i32) {
+    let px = capture(x, y, w, h);
+    let mut out = b"BM".to_vec();
+    let bytes = 54 + px.len() as u32 * 4;
+    for v in [bytes, 0, 54, 40, w as u32, -h as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+        out.extend(v.to_le_bytes());
+    }
+    px.iter().for_each(|p| out.extend(p.to_le_bytes()));
+    std::fs::write(path, out).unwrap();
 }
 
 fn shots(dir: &str) -> bool {
@@ -544,58 +870,44 @@ fn shots(dir: &str) -> bool {
     let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let _back = backdrop(width / 2 - 450, 0, 900, 220, true);
     wait(200);
-    let f = Float::start();
-    let save = |name: &str| {
-        let (w, h) = ((WIN_W * f.k) as i32, (WIN_H * f.k) as i32);
-        let px = capture(f.x, f.y, w, h);
-        let mut out = b"BM".to_vec();
-        for v in [
-            54 + px.len() as u32 * 4,
-            0,
-            54,
-            40,
-            w as u32,
-            -h as u32,
-            1 | 32 << 16,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ] {
-            out.extend(v.to_le_bytes());
+    for (t, theme) in ["black", "dark", "light"].iter().zip(Theme::ALL) {
+        let f = Float::with(&Settings { theme: *theme, ..Settings::default() });
+        let notch = |name: &str| {
+            let (w, h) = ((WIN_W * f.k) as i32, (WIN_H * f.k) as i32);
+            save(format!("{dir}/{t}-{name}.bmp"), f.x, f.y, w, h);
+        };
+        f.command(CMD_TIMER);
+        wait(700);
+        notch("1-playing-timer");
+        f.hotkey(OPEN_OR_CLOSE);
+        wait(700);
+        notch("2-open");
+        f.wheel(true);
+        wait(700);
+        notch("3-volume");
+        f.wheel(false);
+        f.hotkey(CLOSE);
+        let win = Window::open(&f);
+        for page in 0..5 {
+            win.page(page);
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(win.0, &mut r).unwrap() };
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            save(format!("{dir}/{t}-settings-{page}.bmp"), r.left, r.top, w, h);
         }
-        px.iter().for_each(|p| out.extend(p.to_le_bytes()));
-        std::fs::write(format!("{dir}/{name}.bmp"), out).unwrap();
-    };
-    f.command(CMD_TIMER);
-    wait(700);
-    save("1-playing-timer");
-    f.hotkey(OPEN_OR_CLOSE);
-    wait(700);
-    save("2-open");
-    let next: Rect = shapes(View::Full, false)[0];
-    f.click(next.l + 440.0, 40.0);
-    wait(300);
-    save("3-open-next");
-    f.wheel(true);
-    wait(700);
-    save("4-volume");
-    f.wheel(false);
-    wait(100);
-    f.command(CMD_FILE);
-    wait(700);
-    save("6-file");
-    wait(1300);
-    save("7-file-kept");
-    wait(1700);
-    f.hotkey(CLOSE);
-    f.music.pause(true);
-    wait(700);
-    save("8-timer");
-    wait(6500);
-    save("9-timer-dimmed");
+        win.page(1);
+        win.click(828.0, 247.0);
+        wait(700);
+        notch("4-open-mic");
+        if *theme == Theme::Black {
+            f.hotkey(CLOSE);
+            f.music.pause(true);
+            wait(8000);
+            notch("5-timer-dimmed");
+        }
+        drop(f);
+        wait(500);
+    }
     true
 }
 
@@ -606,10 +918,12 @@ fn main() {
     let ok = match args.get(1).map(String::as_str) {
         Some("check") => check(),
         Some("live") => live(),
+        Some("settings") => settings(),
+        Some("files") => files(args.get(2)),
         Some("measure") => measure(),
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
-            println!("use: probe check | live | measure | shots DIR");
+            println!("use: probe check | live | settings | files | measure | shots DIR");
             false
         }
     };

@@ -9,9 +9,9 @@ source of truth for how Float looks and moves.
 
 ## Status
 
-Build steps 1 and 2 of 4: the window, motion and game shortcut, with live music, volume,
-mic, PC load and clock. The timer and file drop are still placeholders, and there is no
-settings window yet.
+Build steps 1 and 2 of 4, and most of step 3: the window, motion and game shortcut, live
+music, volume, mic, PC load and clock, the timer, file drop and the settings window. The
+FPS counter is designed in `design/fps.html` but not built yet.
 
 Music comes from the Windows media controls, so it works with any app that reports to
 them, such as Spotify or a browser tab.
@@ -26,7 +26,15 @@ cargo run --release
 ```
 
 Hover over the notch or press `Alt` + `` ` `` to open it, and `Esc` to close it. The tray icon
-has the placeholder controls and Quit.
+has Settings, the timer and Quit.
+
+- **Timer:** start one from the tray, or put Timer in a bubble (Settings, Contents). Tap
+  the bubble to start or pause, and scroll over it to change the time.
+- **Files:** drag files onto the notch, or onto the top edge of the screen when it is
+  hidden. Drag the file icon out again when you need them. Float only remembers where the
+  files are, until it quits. It never copies or moves them.
+
+Settings are kept in `%APPDATA%\Float\settings.txt`.
 
 If linking fails with a path error, the folder path is too long. Move the project
 somewhere shorter or set `CARGO_TARGET_DIR`.
@@ -38,24 +46,31 @@ cargo test
 cargo build --release
 cargo run --release --example probe -- check
 cargo run --release --example probe -- live
+cargo run --release --example probe -- settings
+cargo run --release --example probe -- files
 cargo run --release --example probe -- measure
 ```
 
 `probe` runs the real app on your PC. `check` moves the pointer and covers the screen
 for a few seconds. `live` plays a silent stand-in song, nudges the volume and mutes the
-mic, then puts them back. `measure` reports RAM and CPU.
+mic, then puts them back. `settings` clicks through the settings window and presses keys.
+`files` drags a file in and out with the real pointer and runs a one minute timer.
+`measure` reports RAM and CPU. Your own settings are left alone.
 
 ## Measurements
 
-Step 2 build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
+Step 3 build, 22 December 2026. Ryzen 5 7600, Radeon RX 9070 XT, Windows 11. Each row is
 one 9 second sample. RAM is the private working set, the figure Task Manager shows.
+Windows counts CPU time in steps of about 0.17% here, so small figures are rough.
 
 | State | RAM | CPU, share of one core |
 |---|---|---|
-| Hidden, after being open | 13.5 MB | 0.000% |
-| Playing, dimmed | 8.7 MB | 0.000% |
-| Playing, timer counting | 9.3 MB | 0.17% |
-| Open, playing | 13.8 MB | 0.17% |
+| Playing, dimmed | 8.8 MB | 0.000% |
+| Playing, timer counting | 9.1 MB | 0.000% |
+| Open, playing | 14.0 MB | 0.69% |
+| Hidden, after being open | 14.1 MB | 0.000% |
+| Settings window open | 22.2 MB | 0.000% |
+| Hidden, after closing settings | 14.8 MB | 0.000% |
 
 Float draws with the Windows software driver (WARP) because the graphics card driver
 added 15 to 19 MB in step 1. Set `FLOAT_GPU=1` to compare. Work done by the Windows
