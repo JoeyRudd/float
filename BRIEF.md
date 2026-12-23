@@ -87,7 +87,6 @@ Look, Contents, Behaviour, Screen care, Games. Changes apply at once and briefly
 
 - Only an ordinary topmost window and `RegisterHotKey`.
 - Never inject, hook graphics, read game memory, install a driver or use a low-level keyboard hook.
-- The Vulkan layer in `layer/` was tried for an in-game FPS number and is shelved. Float doesn't use it.
 - Nothing shows in games until the shortcut is pressed. The notch then closes by itself after 4 s, or 1 s after the pointer leaves it.
 - No promise can be made for every anti-cheat. Exclusive fullscreen may hide the overlay; recommend borderless.
 
