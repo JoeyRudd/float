@@ -56,6 +56,7 @@ enum Do {
     Bubble(Bubble),
     Idle(Idle),
     OpenOn(OpenOn),
+    ShowOn(ShowOn),
     Motion(Motion),
     Startup,
     Dim,
@@ -462,12 +463,14 @@ impl Prefs {
         let mid = d.row(TOP + 65.0, "Animation", "")?;
         d.choose(mid, Motion::ALL, s.motion, Motion::label, Do::Motion)?;
         let mid = d.row(TOP + 130.0, "Start with Windows", "")?;
-        d.switch(mid, self.startup, Do::Startup)
+        d.switch(mid, self.startup, Do::Startup)?;
+        let mid = d.row(TOP + 195.0, "Show on", "")?;
+        d.choose(mid, ShowOn::ALL, s.show_on, ShowOn::label, Do::ShowOn)
     }
 
     fn games(&self, d: &mut Painter, s: &Settings) -> Result<()> {
         d.heading("Games")?;
-        let note = "Works in borderless and most fullscreen games";
+        let note = "Use borderless. Some fullscreen games minimise";
         let mid = d.row(TOP, "Open over games", note)?;
         d.switch(mid, s.games, Do::Games)?;
         let note = match self.refused {
@@ -528,6 +531,7 @@ impl Prefs {
             }
             Do::Idle(v) => app::change(false, |s| s.idle = v),
             Do::OpenOn(v) => app::change(false, |s| s.open_on = v),
+            Do::ShowOn(v) => app::change(true, |s| s.show_on = v),
             Do::Dim => app::change(false, |s| s.dim = !s.dim),
             Do::Shift => app::change(false, |s| s.shift = !s.shift),
             Do::Games => app::change(false, |s| s.games = !s.games),
