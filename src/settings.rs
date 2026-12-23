@@ -46,6 +46,8 @@ choices! {
         Load "load" "PC load",
         Timer "timer" "Timer",
         Mic "mic" "Mic",
+        /// No bubble. The other one takes the room.
+        Off "off" "Off",
     }
 }
 choices! {
@@ -57,6 +59,31 @@ choices! {
     ShowOn { #[default] Main "main" "Main monitor", InUse "in use" "Monitor in use", }
 }
 choices! { OpenOn { #[default] Hover "hover" "Hovering", Click "click" "Clicking", } }
+
+/// The readings PC load can show, in the order of `Settings::load`.
+pub const READINGS: [&str; 3] = ["CPU", "GPU", "RAM"];
+/// The changes that can pop up, in the order of `Settings::popups`.
+pub const POPUPS: [&str; 2] = ["Volume", "Mic"];
+
+/// The chosen names as they go in the file, such as "cpu ram", or "none".
+fn picked<const N: usize>(names: [&str; N], on: [bool; N]) -> String {
+    let words: Vec<String> =
+        names.iter().zip(on).filter(|(_, on)| *on).map(|(n, _)| n.to_lowercase()).collect();
+    if words.is_empty() { "none".into() } else { words.join(" ") }
+}
+
+fn read_picked<const N: usize>(names: [&str; N], text: &str) -> Option<[bool; N]> {
+    let mut on = [false; N];
+    if text != "none" {
+        for word in text.split_whitespace() {
+            on[names.iter().position(|n| n.eq_ignore_ascii_case(word))?] = true;
+        }
+        if !on.contains(&true) {
+            return None;
+        }
+    }
+    Some(on)
+}
 
 impl Size {
     pub fn zoom(self) -> f64 {
@@ -175,8 +202,12 @@ pub struct Settings {
     pub accent: Accent,
     pub size: Size,
     pub motion: Motion,
-    /// Upper, then lower. Never the same.
+    /// Upper, then lower. Never the same, unless both are off.
     pub bubbles: [Bubble; 2],
+    /// Which of `READINGS` PC load shows. At least one.
+    pub load: [bool; 3],
+    /// Which of `POPUPS` show when something outside Float changes them.
+    pub popups: [bool; 2],
     pub idle: Idle,
     pub open_on: OpenOn,
     pub show_on: ShowOn,
@@ -196,6 +227,8 @@ impl Default for Settings {
             size: Size::default(),
             motion: Motion::default(),
             bubbles: [Bubble::Clock, Bubble::Load],
+            load: [true; 3],
+            popups: [true; 2],
             idle: Idle::default(),
             open_on: OpenOn::default(),
             show_on: ShowOn::default(),
@@ -211,17 +244,25 @@ impl Default for Settings {
 impl Settings {
     /// Put `what` in a bubble. If the other one has it already, they trade places.
     pub fn set_bubble(&mut self, slot: usize, what: Bubble) {
-        if self.bubbles[1 - slot] == what {
+        if what != Bubble::Off && self.bubbles[1 - slot] == what {
             self.bubbles[1 - slot] = self.bubbles[slot];
         }
         self.bubbles[slot] = what;
+    }
+
+    /// Show a reading or leave it out. The last one stays, so PC load is never empty.
+    pub fn toggle_reading(&mut self, i: usize) {
+        self.load[i] = !self.load[i];
+        if !self.load.contains(&true) {
+            self.load[i] = true;
+        }
     }
 
     pub fn to_text(&self) -> String {
         let yes = |b: bool| if b { "yes" } else { "no" };
         format!(
             "theme = {}\naccent = {}\nsize = {}\nanimation = {}\nupper bubble = {}\n\
-             lower bubble = {}\nnothing playing = {}\nopen on = {}\nshow on = {}\ndim = {}\n\
+             lower bubble = {}\npc load = {}\npop up = {}\nnothing playing = {}\nopen on = {}\nshow on = {}\ndim = {}\n\
              shift = {}\ngames = {}\nshortcut = {}\ntimer minutes = {}\n",
             self.theme.key(),
             self.accent.key(),
@@ -229,6 +270,8 @@ impl Settings {
             self.motion.key(),
             self.bubbles[0].key(),
             self.bubbles[1].key(),
+            picked(READINGS, self.load),
+            picked(POPUPS, self.popups),
             self.idle.key(),
             self.open_on.key(),
             self.show_on.key(),
@@ -269,6 +312,10 @@ impl Settings {
                         s.set_bubble(1, b);
                     }
                 }
+                "pc load" => {
+                    put(&mut s.load, read_picked(READINGS, v).filter(|on| on.contains(&true)))
+                }
+                "pop up" => put(&mut s.popups, read_picked(POPUPS, v)),
                 "nothing playing" => put(&mut s.idle, Idle::read(v)),
                 "open on" => put(&mut s.open_on, OpenOn::read(v)),
                 "show on" => put(&mut s.show_on, ShowOn::read(v)),
@@ -325,6 +372,8 @@ mod tests {
             size: Size::Large,
             motion: Motion::Off,
             bubbles: [Bubble::Mic, Bubble::Timer],
+            load: [true, false, true],
+            popups: [false, true],
             idle: Idle::Load,
             open_on: OpenOn::Click,
             show_on: ShowOn::InUse,
@@ -338,7 +387,13 @@ mod tests {
 
     #[test]
     fn everything_survives_being_saved() {
-        for s in [Settings::default(), unusual()] {
+        let bare = Settings {
+            bubbles: [Bubble::Off; 2],
+            load: [false, false, true],
+            popups: [false; 2],
+            ..Settings::default()
+        };
+        for s in [Settings::default(), unusual(), bare] {
             assert_eq!(Settings::from_text(&s.to_text()), s);
         }
     }
@@ -355,7 +410,8 @@ mod tests {
 
     #[test]
     fn nonsense_falls_back_to_the_defaults() {
-        let text = "theme = pink\nsize\n= =\ntimer minutes = 0\nshortcut = Alt + F4\ndim = maybe";
+        let text = "theme = pink\nsize\n= =\ntimer minutes = 0\nshortcut = Alt + F4\ndim = maybe\n\
+                    pc load = none\npop up = fps";
         assert_eq!(Settings::from_text(text), Settings::default());
         // Both bubbles the same.
         let s = Settings::from_text("upper bubble = mic\nlower bubble = mic");
@@ -372,6 +428,23 @@ mod tests {
         assert_eq!(s.bubbles, [Bubble::Load, Bubble::Clock]);
         s.set_bubble(1, Bubble::Mic);
         assert_eq!(s.bubbles, [Bubble::Load, Bubble::Mic]);
+        // Turning one off leaves the other alone, also when that one is off.
+        s.set_bubble(0, Bubble::Off);
+        assert_eq!(s.bubbles, [Bubble::Off, Bubble::Mic]);
+        s.set_bubble(1, Bubble::Off);
+        assert_eq!(s.bubbles, [Bubble::Off; 2]);
+    }
+
+    #[test]
+    fn one_reading_always_stays() {
+        let mut s = Settings::default();
+        s.toggle_reading(0);
+        s.toggle_reading(1);
+        assert_eq!(s.load, [false, false, true]);
+        s.toggle_reading(2);
+        assert_eq!(s.load, [false, false, true]);
+        s.toggle_reading(0);
+        assert_eq!(s.load, [true, false, true]);
     }
 
     #[test]

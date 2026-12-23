@@ -34,7 +34,8 @@ The app itself, open and closed:
 
 ### Make it yours
 
-Pick a theme, an accent colour, a size, and what the two small bubbles show.
+Pick a theme, an accent colour and a size. Choose what the two small bubbles show, or turn them off,
+which PC readings you see, and whether volume and mic changes pop up.
 
 | Look | Contents |
 | --- | --- |

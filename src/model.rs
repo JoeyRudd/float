@@ -123,6 +123,7 @@ impl Model {
             view: self.view(),
             extras: Extras { timer: self.timer.is_some(), file: !self.held.is_empty() },
             bubbles: self.settings.bubbles,
+            readings: self.settings.load.iter().filter(|on| **on).count(),
             length: self.length(),
         }
     }

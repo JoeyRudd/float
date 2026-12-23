@@ -30,7 +30,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 use crate::art::Art;
 use crate::audio::{Audio, Change};
 use crate::draw::{Fonts, Pointer};
-use crate::layout::{self, Button, CATCH, EDGE, Hit, Rect, View, WIN_H, WIN_W, shapes};
+use crate::layout::{self, Button, CATCH, EDGE, Hit, Plan, Rect, View, WIN_H, WIN_W};
 use crate::load::Reader;
 use crate::media::{Ask, Media};
 use crate::model::{Event, Model, Song, name_of};
@@ -391,11 +391,8 @@ impl App {
             D3D_DRIVER_TYPE_WARP
         };
         // Already on screen: stay put instead of sliding in again.
-        let rest = if self.shown {
-            self.model.plan().shapes()
-        } else {
-            shapes(View::Hide, Default::default())
-        };
+        let rest =
+            if self.shown { self.model.plan().shapes() } else { Plan::new(View::Hide).shapes() };
         let theme = self.model.settings.theme;
         self.render = Some(Renderer::new(self.host, self.scale, self.animate, first, rest, theme)?);
         self.place();
@@ -876,9 +873,10 @@ impl App {
         let before = self.model.levels;
         self.read_audio();
         let now = self.model.levels;
-        if what == Change::Output as usize && now.volume != before.volume {
+        let [volume, mic] = self.model.settings.popups;
+        if volume && what == Change::Output as usize && now.volume != before.volume {
             self.flash(Event::Volume, EVENT_MS);
-        } else if what == Change::Mic as usize && now.mic_muted != before.mic_muted {
+        } else if mic && what == Change::Mic as usize && now.mic_muted != before.mic_muted {
             self.flash(Event::Mic, EVENT_MS);
         } else if now != before {
             self.refresh();
