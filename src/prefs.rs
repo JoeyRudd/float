@@ -470,7 +470,7 @@ impl Prefs {
 
     fn games(&self, d: &mut Painter, s: &Settings) -> Result<()> {
         d.heading("Games")?;
-        let note = "Works in borderless and most fullscreen games";
+        let note = "Use borderless. Some fullscreen games minimise";
         let mid = d.row(TOP, "Open over games", note)?;
         d.switch(mid, s.games, Do::Games)?;
         let note = match self.refused {

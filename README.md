@@ -36,7 +36,10 @@ Float only remembers where dropped files are, until it quits. It never copies or
 
 - While it's open over a game it can upset variable refresh rate (VRR). It does on my PC at
   1440p 320 Hz.
-- It may not show over games in exclusive fullscreen. Use borderless.
+- Use borderless in games. In exclusive fullscreen, opening the notch can knock the game out of
+  fullscreen. It did with my DirectX 11 test game.
+- While it's open over a borderless game, frames reach the screen about 3 ms later (9.2 ms
+  instead of 6.1 ms at 320 Hz, in the same test). While it's hidden it adds nothing I could measure.
 - Switching the audio output uses an undocumented Windows API, because there's no public one.
   If an update breaks it, only that button stops working.
 
