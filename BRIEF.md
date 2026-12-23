@@ -1,13 +1,12 @@
 # Float: build brief
 
 A floating dynamic notch for Windows desktops, written in native Rust.
-Status: design approved 22 Dec 2026. No app code written yet.
+The original plan from 22 Dec 2026, kept for the design numbers and the rules. The README says what works now.
 
 ## Design reference
 
 - `design/prototype.html`: open in any browser. This is the source of truth for look and behaviour.
 - `design/*.jpg`: open notch, settings, light theme, in-game overlay.
-- Online copy (private): https://claude.ai/artifact/Ukc3DPNdxNyg7CAJNLDs4Y, board "B. Float, refined". Ignore the other boards.
 
 If this brief and the prototype disagree, follow the prototype.
 
@@ -104,7 +103,3 @@ Look, Contents, Behaviour, Screen care, Games. Changes apply at once and briefly
 4. Multiple monitors, display scaling, more games, installer.
 
 Step 1 is done when it runs on the PC, matches the prototype's motion, passes clicks through the gaps, opens over a borderless game, and has recorded RAM and idle CPU numbers.
-
-## Starting prompt for the new chat
-
-> Read BRIEF.md and open design/prototype.html. Build step 1 only, in this folder. Test it on this PC and report real RAM and idle CPU numbers.
