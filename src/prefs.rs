@@ -20,14 +20,14 @@ use windows::core::{Interface, PCWSTR, Result, w};
 use windows_numerics::Matrix3x2;
 
 use crate::app::{self, Preview};
-use crate::draw::{At, Canvas, color, span};
+use crate::draw::{At, Canvas, PLUS, TICK, color, span};
 use crate::settings::*;
 use crate::startup;
 use crate::theme::Palette;
 
 pub const CLASS: PCWSTR = w!("FloatSettings");
 const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 424.0;
+const HEIGHT: f32 = 489.0;
 const LEFT: f32 = 216.0;
 const RIGHT: f32 = 848.0;
 /// Top of the first thing under a page's heading.
@@ -54,6 +54,10 @@ enum Do {
     Size(Size),
     Slot(usize),
     Bubble(Bubble),
+    /// One of `READINGS`.
+    Reading(usize),
+    /// One of `POPUPS`.
+    Popup(usize),
     Idle(Idle),
     OpenOn(OpenOn),
     ShowOn(ShowOn),
@@ -239,6 +243,28 @@ impl Painter<'_> {
         Ok(())
     }
 
+    /// Buttons that each go on and off by themselves, ending at the right edge.
+    /// Apart from each other and with a tick or a plus, so they don't look like `choose`.
+    fn pick(&mut self, mid: f32, names: &[&str], on: &[bool], to: fn(usize) -> Do) -> Result<()> {
+        let mut x = RIGHT;
+        for (i, (name, on)) in names.iter().zip(on).enumerate().rev() {
+            // As wide as the bolder text either way, so nothing moves when it changes.
+            let w = self.c.measure(&[span(name, 14.0, 600, 0)])? + 48.0;
+            x -= w;
+            let (back, ink, mark, weight) = if *on {
+                (self.look.chosen, self.look.window, TICK, 600)
+            } else {
+                (self.look.field, self.look.text, PLUS, 500)
+            };
+            self.c.fill(x, mid - 20.0, w, 40.0, 6.0, back)?;
+            self.c.icon(mark, x + 11.0, mid - 8.0, 16.0, ink, false)?;
+            self.c.text(&[span(name, 14.0, weight, ink)], At::Left(x + 33.0), mid)?;
+            self.zone(x, mid - 20.0, w, 40.0, to(i));
+            x -= 6.0;
+        }
+        Ok(())
+    }
+
     fn switch(&mut self, mid: f32, on: bool, what: Do) -> Result<()> {
         let (l, t) = (RIGHT - 36.0, mid - 10.0);
         let (back, knob, at) = if on {
@@ -371,7 +397,7 @@ impl Prefs {
             self.nav(d, y, name, Do::Page(page), page == self.page, d.look.text)?;
             y += 42.0;
         }
-        self.nav(d, 368.0, "Restore defaults", Do::Restore, false, d.look.muted)?;
+        self.nav(d, HEIGHT - 56.0, "Restore defaults", Do::Restore, false, d.look.muted)?;
         d.zone(741.0, 0.0, 46.0, 40.0, Do::Minimize);
         d.zone(833.0, 0.0, 47.0, 40.0, Do::Close);
         Ok(())
@@ -439,12 +465,18 @@ impl Prefs {
         d.c.text(&music, At::Left(LEFT + 114.0), TOP + 48.0)?;
         for (slot, bubble) in s.bubbles.iter().enumerate() {
             let (x, y) = (700.0, TOP + 52.0 * slot as f32);
-            d.c.fill(x, y, 148.0, 44.0, 18.0, d.look.field)?;
+            let off = *bubble == Bubble::Off;
+            if off {
+                d.c.ring([x, y, 148.0, 44.0, 18.0], -1.0, 1.0, d.look.track)?;
+            } else {
+                d.c.fill(x, y, 148.0, 44.0, 18.0, d.look.field)?;
+            }
             let on = slot == self.slot;
             if on {
                 d.chosen([x, y, 148.0, 44.0, 18.0])?;
             }
-            let name = [span(bubble.label(), 14.0, if on { 600 } else { 500 }, d.look.text)];
+            let ink = if off { d.look.muted } else { d.look.text };
+            let name = [span(bubble.label(), 14.0, if on { 600 } else { 500 }, ink)];
             d.c.text(&name, At::Middle(x + 74.0), y + 22.0)?;
             d.zone(x, y, 148.0, 44.0, Do::Slot(slot));
         }
@@ -453,7 +485,11 @@ impl Prefs {
         d.choose(mid, Bubble::ALL, s.bubbles[self.slot], Bubble::label, Do::Bubble)?;
         let mid = d.row(279.0, "With nothing playing", "")?;
         d.choose(mid, Idle::ALL, s.idle, Idle::label, Do::Idle)?;
-        Ok(())
+        let one = s.load.iter().filter(|on| **on).count() == 1;
+        let mid = d.row(344.0, "PC load shows", if one { "At least one stays on" } else { "" })?;
+        d.pick(mid, &READINGS, &s.load, Do::Reading)?;
+        let mid = d.row(409.0, "Pop up when changed", "")?;
+        d.pick(mid, &POPUPS, &s.popups, Do::Popup)
     }
 
     fn behaviour(&self, d: &mut Painter, s: &Settings) -> Result<()> {
@@ -529,6 +565,13 @@ impl Prefs {
                 let slot = self.slot;
                 app::change(true, |s| s.set_bubble(slot, v));
             }
+            Do::Reading(i) => {
+                // Only open the notch when that shows the difference.
+                let seen = |s: &Settings| s.bubbles.contains(&Bubble::Load);
+                let show = app::preview().is_some_and(|p| seen(&p.settings));
+                app::change(show, |s| s.toggle_reading(i));
+            }
+            Do::Popup(i) => app::change(false, |s| s.popups[i] = !s.popups[i]),
             Do::Idle(v) => app::change(false, |s| s.idle = v),
             Do::OpenOn(v) => app::change(false, |s| s.open_on = v),
             Do::ShowOn(v) => app::change(true, |s| s.show_on = v),

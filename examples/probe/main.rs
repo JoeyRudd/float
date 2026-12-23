@@ -27,7 +27,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use float::app::*;
-use float::layout::{Extras, Rect, SHAPES, View, WIN_H, WIN_W};
+use float::layout::{Extras, Plan, Rect, SHAPES, View, WIN_H, WIN_W};
 use float::motion::MOVE;
 use float::settings::*;
 use music::{Music, SONGS};
@@ -64,7 +64,11 @@ struct Float {
 }
 
 fn shapes(view: View, timer: bool) -> [Rect; SHAPES] {
-    float::layout::shapes(view, Extras { timer, file: false })
+    beside(view, Extras { timer, file: false })
+}
+
+fn beside(view: View, extras: Extras) -> [Rect; SHAPES] {
+    Plan { extras, ..Plan::new(view) }.shapes()
 }
 
 fn settings_file() -> PathBuf {
@@ -665,9 +669,11 @@ fn settings() -> bool {
     let (got, want) = ((size.right - size.left) as f64, WIN_W * f.k * 1.15);
     r.line((got - want).abs() < 2.0, "Large makes it bigger", format!("{got} px, wanted {want}"));
     win.page(1);
-    // Mic.
-    win.click(815.0, 247.0);
+    // Mic, then PC load when idle, without RAM, and no volume pop-ups.
+    win.click(770.0, 247.0);
     win.click(815.0, 312.0);
+    win.click(810.0, 377.0);
+    win.click(730.0, 442.0);
     win.page(2);
     win.click(820.0, 137.0);
     win.click(830.0, 202.0);
@@ -680,6 +686,8 @@ fn settings() -> bool {
         theme: Theme::Light,
         size: Size::Large,
         bubbles: [Bubble::Clock, Bubble::Mic],
+        load: [true, true, false],
+        popups: [false, true],
         idle: Idle::Load,
         open_on: OpenOn::Click,
         motion: Motion::Off,
@@ -760,7 +768,7 @@ fn settings() -> bool {
     wait(1200);
 
     let win = Window::open(&f);
-    win.click(92.0, 388.0);
+    win.click(92.0, 453.0);
     r.line(saved() == Settings::default(), "Restore defaults", String::new());
     win.click(856.0, 20.0);
     let gone = unsafe { FindWindowW(SETTINGS_CLASS, None) }.is_err();
@@ -828,7 +836,7 @@ fn files(dir: Option<&String>) -> bool {
         wait(120);
     };
     let extras = Extras { timer: true, file: true };
-    let held = float::layout::shapes(View::Play, extras)[3];
+    let held = beside(View::Play, extras)[3];
     point_at(middle(from));
     wait(100);
     button(MOUSEEVENTF_LEFTDOWN);
@@ -848,7 +856,7 @@ fn files(dir: Option<&String>) -> bool {
     f.hotkey(OPEN_OR_CLOSE);
     wait(600);
     notch("4-open");
-    let big = float::layout::shapes(View::Full, extras)[3];
+    let big = beside(View::Full, extras)[3];
     r.line(on(big), "the open notch shows the file too", String::new());
     f.hotkey(CLOSE);
     wait(600);

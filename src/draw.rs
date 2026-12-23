@@ -11,7 +11,7 @@ use crate::art::{Art, SIDE};
 use crate::layout::{BUTTONS, Button, Content, VOLUME, seek_bar};
 use crate::model::{Model, clock, name_of};
 use crate::path::{self, Cmd};
-use crate::settings::Bubble;
+use crate::settings::{Bubble, READINGS};
 use crate::theme::Palette;
 
 const PREV: &str = "M18 6v12l-9-6zM6 6h2v12H6z";
@@ -25,9 +25,11 @@ const BOX: &str = "M6 3h12v18H6zM12 7h.01M9 14a3 3 0 1 0 6 0a3 3 0 1 0-6 0";
 const MIC: &str = "M9 6a3 3 0 0 1 6 0v5a3 3 0 0 1-6 0zM5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3";
 const SLASH: &str = "M4 4l16 16";
 const PAPER: &str = "M6 3h8l4 4v14H6zM14 3v4h4";
+pub const TICK: &str = "M5 12.500l4.500 4.500L19 7.500";
+pub const PLUS: &str = "M12 6v12M6 12h12";
 #[cfg(test)]
-pub const ICONS: [&str; 11] =
-    [PREV, PLAY, PAUSE, NEXT, SPEAKER, WAVES, PHONES, BOX, MIC, SLASH, PAPER];
+pub const ICONS: [&str; 13] =
+    [PREV, PLAY, PAUSE, NEXT, SPEAKER, WAVES, PHONES, BOX, MIC, SLASH, PAPER, TICK, PLUS];
 
 static FONT: &[u8] = include_bytes!("../assets/fonts/HankenGrotesk.ttf");
 
@@ -122,21 +124,16 @@ impl Canvas<'_> {
             Content::Clock => {
                 self.text(&[span(&m.time, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
             }
-            Content::Load => {
-                let [cpu, gpu, ram] = [m.load.cpu, m.load.gpu, m.load.ram].map(number);
-                let parts = [("CPU ", &*cpu), ("GPU ", &*gpu), ("RAM ", &*ram)];
-                let mut widths = [0.0; 3];
-                for (at, (k, v)) in widths.iter_mut().zip(parts) {
-                    *at = self.measure(&[
-                        span(k, 14.0, 500, self.look.muted),
-                        span(v, 14.0, 600, self.look.text),
-                    ])?;
+            Content::Load(_) => {
+                let parts = readings(m);
+                let mut widths = Vec::new();
+                for (k, v) in &parts {
+                    widths.push(self.measure(&self.pair(k, v, 14.0))?);
                 }
-                let mut x = (w - widths.iter().sum::<f32>() - 28.0) / 2.0;
-                for (width, (k, v)) in widths.iter().zip(parts) {
-                    let pair =
-                        [span(k, 14.0, 500, self.look.muted), span(v, 14.0, 600, self.look.text)];
-                    self.text(&pair, At::Left(x), mid)?;
+                let gaps = 14.0 * (parts.len() - 1) as f32;
+                let mut x = (w - widths.iter().sum::<f32>() - gaps) / 2.0;
+                for (width, (k, v)) in widths.iter().zip(&parts) {
+                    self.text(&self.pair(k, v, 14.0), At::Left(x), mid)?;
                     x += width + 14.0;
                 }
                 Ok(())
@@ -218,31 +215,40 @@ impl Canvas<'_> {
                     false,
                 )
             }
-            Content::Bubble(Bubble::Clock) => self.bubble(&m.date, &m.time),
-            Content::Bubble(Bubble::Timer) => {
-                let label = match m.timer {
-                    None => "Start",
-                    Some(t) if t.running() => "Timer",
-                    Some(_) => "Paused",
-                };
-                self.bubble(label, &clock(m.timer_left(now).ceil()))
-            }
-            Content::Bubble(Bubble::Mic) => self.bubble(
-                "Mic",
-                match m.levels.mic_muted {
-                    Some(true) => "Muted",
-                    Some(false) => "Live",
-                    None => "None",
-                },
-            ),
-            Content::Bubble(Bubble::Load) => {
-                let (cpu, gpu) = (number(m.load.cpu), number(m.load.gpu));
-                let sides = [("CPU ", &cpu, At::Left(16.0)), ("GPU ", &gpu, At::Right(w - 16.0))];
-                for (k, v, at) in sides {
-                    let k = span(k, 13.0, 500, self.look.muted);
-                    self.text(&[k, span(v, 14.0, 600, self.look.text)], at, mid)?;
+            Content::Bubble(Bubble::Load) => match &readings(m)[..] {
+                [(k, v)] => self.bubble(k, v),
+                [a, b] => {
+                    self.text(&self.pair(a.0, &a.1, 13.0), At::Left(16.0), mid)?;
+                    self.text(&self.pair(b.0, &b.1, 13.0), At::Right(w - 16.0), mid)
+                }
+                all => {
+                    // No room side by side, so each name goes above its number.
+                    for (i, (k, v)) in all.iter().enumerate() {
+                        let x = At::Middle(w / 2.0 + 37.0 * (i as f32 - 1.0));
+                        self.text(&[span(k, 12.0, 500, self.look.muted)], x, 17.0)?;
+                        self.text(&[span(v, 14.0, 600, self.look.text)], x, 34.0)?;
+                    }
+                    Ok(())
+                }
+            },
+            Content::Tall(Bubble::Load) => {
+                let parts = readings(m);
+                let top = mid - 13.0 * (parts.len() - 1) as f32;
+                for (i, (k, v)) in parts.iter().enumerate() {
+                    let y = top + 26.0 * i as f32;
+                    self.text(&[span(k, 13.0, 500, self.look.muted)], At::Left(16.0), y)?;
+                    self.text(&[span(v, 16.0, 600, self.look.text)], At::Right(w - 16.0), y)?;
                 }
                 Ok(())
+            }
+            Content::Bubble(b) => {
+                let (label, value) = words(b, m, now);
+                self.bubble(&label, &value)
+            }
+            Content::Tall(b) => {
+                let (label, value) = words(b, m, now);
+                self.text(&[span(&label, 13.0, 500, self.look.muted)], At::Left(16.0), 41.0)?;
+                self.text(&[span(&value, 24.0, 600, self.look.text)], At::Left(16.0), 67.0)
             }
         }
     }
@@ -251,6 +257,12 @@ impl Canvas<'_> {
     fn bubble(&self, label: &str, value: &str) -> Result<()> {
         self.text(&[span(label, 13.0, 500, self.look.muted)], At::Left(16.0), 26.0)?;
         self.text(&[span(value, 16.0, 600, self.look.text)], At::Right(116.0), 26.0)
+    }
+
+    /// A quiet name and its number, such as "CPU 12".
+    fn pair<'a>(&self, name: &'a str, value: &'a str, size: f32) -> [Span<'a>; 3] {
+        let quiet = |text| span(text, size, 500, self.look.muted);
+        [quiet(name), quiet(" "), span(value, 14.0, 600, self.look.text)]
     }
 
     /// `name` and `end`, with the middle of the name cut out until it fits in `room`.
@@ -551,6 +563,38 @@ impl Canvas<'_> {
 fn rounded(l: f32, t: f32, w: f32, h: f32, r: f32) -> D2D1_ROUNDED_RECT {
     let rect = D2D_RECT_F { left: l, top: t, right: l + w, bottom: t + h };
     D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }
+}
+
+/// The readings the person picked, with their names.
+fn readings(m: &Model) -> Vec<(&'static str, String)> {
+    let all = READINGS.into_iter().zip([m.load.cpu, m.load.gpu, m.load.ram]);
+    all.zip(m.settings.load).filter(|(_, on)| *on).map(|((k, v), _)| (k, number(v))).collect()
+}
+
+/// The label and value of a bubble that has just one of each.
+fn words(what: Bubble, m: &Model, now: f64) -> (String, String) {
+    let (label, value) = match what {
+        Bubble::Clock => return (m.date.clone(), m.time.clone()),
+        Bubble::Timer => {
+            let label = match m.timer {
+                None => "Start",
+                Some(t) if t.running() => "Timer",
+                Some(_) => "Paused",
+            };
+            return (label.into(), clock(m.timer_left(now).ceil()));
+        }
+        Bubble::Mic => (
+            "Mic",
+            match m.levels.mic_muted {
+                Some(true) => "Muted",
+                Some(false) => "Live",
+                None => "None",
+            },
+        ),
+        // Drawn by themselves, or not at all.
+        Bubble::Load | Bubble::Off => ("", ""),
+    };
+    (label.into(), value.into())
 }
 
 /// A whole number, or a dash while there is none.

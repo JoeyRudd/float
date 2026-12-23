@@ -183,7 +183,11 @@ impl Renderer {
 fn counts(c: Content) -> bool {
     matches!(
         c,
-        Content::Full | Content::Timer | Content::SideTimer | Content::Bubble(Bubble::Timer)
+        Content::Full
+            | Content::Timer
+            | Content::SideTimer
+            | Content::Bubble(Bubble::Timer)
+            | Content::Tall(Bubble::Timer)
     )
 }
 

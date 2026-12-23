@@ -13,6 +13,7 @@ It's a small for-fun project in Rust, built with a lot of help from Claude Code.
 - Runs a timer
 - Holds files you drop on it, so you can drag them out somewhere else
 - Shows a clock and CPU, GPU and RAM use
+- Lets you pick what goes in it: the two bubbles (or none), which PC readings, and what pops up
 - Opens over borderless games with a shortcut
 - Stays on your main monitor, or follows the one you're using
 

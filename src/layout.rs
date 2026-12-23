@@ -63,7 +63,8 @@ pub struct Extras {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
     Clock,
-    Load,
+    /// How many readings it shows.
+    Load(usize),
     Timer,
     Play,
     Full,
@@ -73,6 +74,8 @@ pub enum Content {
     SideTimer,
     Output,
     Bubble(Bubble),
+    /// The only bubble, as tall as the open notch.
+    Tall(Bubble),
     /// A held file, beside the resting notch and beside the open one.
     Held,
     HeldOpen,
@@ -83,7 +86,7 @@ impl Content {
     pub fn size(self) -> (f64, f64) {
         match self {
             Content::Clock => (68.0, 36.0),
-            Content::Load => (196.0, 36.0),
+            Content::Load(readings) => (load_width(readings), 36.0),
             Content::Timer => (72.0, 36.0),
             Content::Play => (216.0, 36.0),
             Content::Full => (472.0, 112.0),
@@ -93,9 +96,15 @@ impl Content {
             Content::SideTimer => (64.0, 36.0),
             Content::Output | Content::Held => (36.0, 36.0),
             Content::Bubble(_) => (132.0, 52.0),
+            Content::Tall(_) => (132.0, 112.0),
             Content::HeldOpen => (52.0, 52.0),
         }
     }
+}
+
+/// The resting PC load pill.
+fn load_width(readings: usize) -> f64 {
+    10.0 + 62.0 * readings as f64
 }
 
 /// Unused shapes wait behind the main one.
@@ -114,59 +123,6 @@ fn row(widths: [f64; SHAPES]) -> [Rect; SHAPES] {
         l += w + 6.0;
         r
     })
-}
-
-/// Main shape first, then the extras. The held file is always last.
-pub fn shapes(view: View, extras: Extras) -> [Rect; SHAPES] {
-    let file = if extras.file { 36.0 } else { 0.0 };
-    match view {
-        View::Hide => {
-            let gone = Rect { t: -44.0, ..TUCKED };
-            [g(606.0, 68.0, 36.0, 18.0, -44.0), gone, gone, gone]
-        }
-        View::Clock => row([68.0, 0.0, 0.0, file]),
-        View::Load => row([196.0, 0.0, 0.0, file]),
-        View::Timer => row([72.0, 0.0, 0.0, file]),
-        View::Play => row([216.0, if extras.timer { 64.0 } else { 0.0 }, 0.0, file]),
-        View::Held => row([36.0, 0.0, 0.0, 0.0]),
-        View::Volume => row([248.0, 36.0, 0.0, 0.0]),
-        View::Mic | View::Done => row([132.0, 0.0, 0.0, 0.0]),
-        View::File => [g(508.0, 264.0, 72.0, 24.0, 8.0), TUCKED, TUCKED, TUCKED],
-        View::Full => {
-            // The held file makes the group 60 px wider, so the rest moves over by half.
-            let by = if extras.file { -30.0 } else { 0.0 };
-            [
-                g(334.0 + by, 472.0, 112.0, 24.0, 8.0),
-                g(814.0 + by, 132.0, 52.0, 20.0, 8.0),
-                g(814.0 + by, 132.0, 52.0, 20.0, 68.0),
-                if extras.file { g(954.0 + by, 52.0, 52.0, 20.0, 8.0) } else { TUCKED },
-            ]
-        }
-    }
-}
-
-pub fn contents(view: View, extras: Extras, bubbles: [Bubble; 2]) -> [Option<Content>; SHAPES] {
-    use Content as C;
-    let file = extras.file.then_some(C::Held);
-    match view {
-        // A hidden notch keeps the clock on it while it slides away.
-        View::Hide => [Some(C::Clock), None, None, None],
-        View::Clock => [Some(C::Clock), None, None, file],
-        View::Load => [Some(C::Load), None, None, file],
-        View::Timer => [Some(C::Timer), None, None, file],
-        View::Play => [Some(C::Play), extras.timer.then_some(C::SideTimer), None, file],
-        View::Held => [Some(C::Held), None, None, None],
-        View::Full => [
-            Some(C::Full),
-            Some(C::Bubble(bubbles[0])),
-            Some(C::Bubble(bubbles[1])),
-            extras.file.then_some(C::HeldOpen),
-        ],
-        View::Volume => [Some(C::Volume), Some(C::Output), None, None],
-        View::Mic => [Some(C::Mic), None, None, None],
-        View::File => [Some(C::File), None, None, None],
-        View::Done => [Some(C::Done), None, None, None],
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,17 +183,83 @@ pub struct Plan {
     pub view: View,
     pub extras: Extras,
     pub bubbles: [Bubble; 2],
+    /// How many readings PC load shows, 1 to 3.
+    pub readings: usize,
     /// Length of the song in seconds, or zero.
     pub length: f64,
 }
 
 impl Plan {
+    /// A view as it is with the default settings, and nothing beside it.
+    pub fn new(view: View) -> Self {
+        let bubbles = [Bubble::Clock, Bubble::Load];
+        Self { view, extras: Extras::default(), bubbles, readings: 3, length: 0.0 }
+    }
+
+    /// Main shape first, then the extras. The held file is always last.
     pub fn shapes(&self) -> [Rect; SHAPES] {
-        shapes(self.view, self.extras)
+        let file = if self.extras.file { 36.0 } else { 0.0 };
+        match self.view {
+            View::Hide => {
+                let gone = Rect { t: -44.0, ..TUCKED };
+                [g(606.0, 68.0, 36.0, 18.0, -44.0), gone, gone, gone]
+            }
+            View::Clock => row([68.0, 0.0, 0.0, file]),
+            View::Load => row([load_width(self.readings), 0.0, 0.0, file]),
+            View::Timer => row([72.0, 0.0, 0.0, file]),
+            View::Play => row([216.0, if self.extras.timer { 64.0 } else { 0.0 }, 0.0, file]),
+            View::Held => row([36.0, 0.0, 0.0, 0.0]),
+            View::Volume => row([248.0, 36.0, 0.0, 0.0]),
+            View::Mic | View::Done => row([132.0, 0.0, 0.0, 0.0]),
+            View::File => [g(508.0, 264.0, 72.0, 24.0, 8.0), TUCKED, TUCKED, TUCKED],
+            View::Full => self.open(),
+        }
+    }
+
+    /// The open notch, its bubbles and the held file, centred as one group.
+    fn open(&self) -> [Rect; SHAPES] {
+        let [upper, lower] = self.bubbles.map(|b| b != Bubble::Off);
+        let side = if upper || lower { 140.0 } else { 0.0 };
+        let file = if self.extras.file { 60.0 } else { 0.0 };
+        let l = 640.0 - (472.0 + side + file) / 2.0;
+        let bubble = |on: bool, other: bool, t: f64| match (on, other) {
+            (false, _) => TUCKED,
+            (true, true) => g(l + 480.0, 132.0, 52.0, 20.0, t),
+            (true, false) => g(l + 480.0, 132.0, 112.0, 24.0, 8.0),
+        };
+        [
+            g(l, 472.0, 112.0, 24.0, 8.0),
+            bubble(upper, lower, 8.0),
+            bubble(lower, upper, 68.0),
+            if self.extras.file { g(l + 480.0 + side, 52.0, 52.0, 20.0, 8.0) } else { TUCKED },
+        ]
     }
 
     pub fn contents(&self) -> [Option<Content>; SHAPES] {
-        contents(self.view, self.extras, self.bubbles)
+        use Content as C;
+        let file = self.extras.file.then_some(C::Held);
+        match self.view {
+            // A hidden notch keeps the clock on it while it slides away.
+            View::Hide => [Some(C::Clock), None, None, None],
+            View::Clock => [Some(C::Clock), None, None, file],
+            View::Load => [Some(C::Load(self.readings)), None, None, file],
+            View::Timer => [Some(C::Timer), None, None, file],
+            View::Play => [Some(C::Play), self.extras.timer.then_some(C::SideTimer), None, file],
+            View::Held => [Some(C::Held), None, None, None],
+            View::Full => {
+                let [upper, lower] = match self.bubbles {
+                    [Bubble::Off, Bubble::Off] => [None, None],
+                    [one, Bubble::Off] => [Some(C::Tall(one)), None],
+                    [Bubble::Off, one] => [None, Some(C::Tall(one))],
+                    both => both.map(|b| Some(C::Bubble(b))),
+                };
+                [Some(C::Full), upper, lower, self.extras.file.then_some(C::HeldOpen)]
+            }
+            View::Volume => [Some(C::Volume), Some(C::Output), None, None],
+            View::Mic => [Some(C::Mic), None, None, None],
+            View::File => [Some(C::File), None, None, None],
+            View::Done => [Some(C::Done), None, None, None],
+        }
     }
 
     /// Which control is at a point in window coordinates.
@@ -260,11 +282,13 @@ impl Plan {
             Content::Volume => VOLUME.contains(x, y).then(|| Hit::Volume(along(VOLUME, x))),
             Content::Mic => Some(Hit::Mic),
             Content::Output => Some(Hit::Output),
-            Content::Bubble(b @ (Bubble::Timer | Bubble::Mic)) => Some(Hit::Bubble(b)),
-            Content::Bubble(_) | Content::SideTimer => None,
+            Content::Bubble(b) | Content::Tall(b) => {
+                matches!(b, Bubble::Timer | Bubble::Mic).then_some(Hit::Bubble(b))
+            }
+            Content::SideTimer => None,
             Content::File | Content::Held | Content::HeldOpen => Some(Hit::File),
             Content::Done => Some(Hit::Done),
-            Content::Clock | Content::Load | Content::Timer | Content::Play => Some(Hit::Open),
+            Content::Clock | Content::Load(_) | Content::Timer | Content::Play => Some(Hit::Open),
         }
     }
 }
@@ -288,18 +312,24 @@ mod tests {
     ];
 
     fn plan(view: View) -> Plan {
-        Plan {
-            view,
-            extras: Extras::default(),
-            bubbles: [Bubble::Clock, Bubble::Timer],
-            length: 221.0,
-        }
+        Plan { bubbles: [Bubble::Clock, Bubble::Timer], length: 221.0, ..Plan::new(view) }
     }
 
     fn every() -> impl Iterator<Item = Plan> {
         let some = [(false, false), (true, false), (false, true), (true, true)];
+        let bubbles = [
+            [Bubble::Clock, Bubble::Timer],
+            [Bubble::Clock, Bubble::Off],
+            [Bubble::Off, Bubble::Timer],
+            [Bubble::Off, Bubble::Off],
+        ];
         ALL.into_iter().flat_map(move |v| {
-            some.map(|(timer, file)| Plan { extras: Extras { timer, file }, ..plan(v) })
+            some.into_iter().flat_map(move |(timer, file)| {
+                bubbles.into_iter().flat_map(move |bubbles| {
+                    let extras = Extras { timer, file };
+                    (1..=3).map(move |readings| Plan { extras, bubbles, readings, ..plan(v) })
+                })
+            })
         })
     }
 
@@ -328,7 +358,10 @@ mod tests {
 
     #[test]
     fn shapes_match_the_prototype() {
-        let at = |v, timer| shapes(v, Extras { timer, file: false }).map(|r| r.l + ORIGIN);
+        let at = |v, timer| {
+            let extras = Extras { timer, file: false };
+            Plan { extras, ..plan(v) }.shapes().map(|r| r.l + ORIGIN)
+        };
         assert_eq!(at(View::Play, true)[..2], [497.0, 719.0]);
         assert_eq!(at(View::Play, false)[0], 532.0);
         assert_eq!(at(View::Volume, false)[..2], [495.0, 749.0]);
@@ -373,6 +406,17 @@ mod tests {
         assert_eq!(plan(View::Play).hit(350.0, 20.0), Some(Hit::Open));
         assert_eq!(plan(View::Hide).hit(350.0, 2.0), Some(Hit::Open));
         assert_eq!(plan(View::Hide).hit(350.0, 20.0), None);
+    }
+
+    #[test]
+    fn a_bubble_on_its_own_takes_all_the_height() {
+        for bubbles in [[Bubble::Mic, Bubble::Off], [Bubble::Off, Bubble::Mic]] {
+            let p = Plan { bubbles, ..plan(View::Full) };
+            assert_eq!(p.hit(590.0, 20.0), Some(Hit::Bubble(Bubble::Mic)));
+            assert_eq!(p.hit(590.0, 100.0), Some(Hit::Bubble(Bubble::Mic)));
+        }
+        let none = Plan { bubbles: [Bubble::Off; 2], ..plan(View::Full) };
+        assert_eq!(none.hit(590.0, 60.0), None);
     }
 
     #[test]
