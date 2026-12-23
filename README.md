@@ -49,9 +49,6 @@ menu has the timer and Quit. Add `-- --tray` to start without the window, as Win
   **Known problem:** while the notch is open over a game it can
   upset variable refresh rate (VRR). On the PC below it does at 1440p 320 Hz.
 
-`layer/` is a shelved experiment that draws an FPS number inside Vulkan games. Float no
-longer uses it.
-
 Settings are kept in `%APPDATA%\Float\settings.txt`.
 
 To build the installer, get [Inno Setup 6](https://jrsoftware.org/isinfo.php), then run its

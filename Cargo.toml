@@ -1,6 +1,3 @@
-[workspace]
-members = ["layer"]
-
 [package]
 name = "float"
 version = "0.1.0"
