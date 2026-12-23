@@ -54,6 +54,7 @@ Album art fills the full height of the left end. Clicks in the gaps must reach t
 - Volume, mic and file events show for about 1.6 s, then return to the previous state. They stay while the pointer is over them.
 - Scrolling over the notch changes volume.
 - With nothing playing: hide (default), clock or PC load. The top edge brings it back.
+- Shows on the main monitor (default) or the monitor in use. A game only hides the notch on the monitor it fills, also while another monitor is in use.
 - OLED: after about 5 s without a change, text dims to 55%. The playing bars keep moving, unlike in the prototype, so Float doesn't look frozen. Position shifts by 1-2 px every few seconds in the prototype; use a much slower interval in the app.
 
 ## Colour

@@ -14,6 +14,7 @@ It's a small for-fun project in Rust, built with a lot of help from Claude Code.
 - Holds files you drop on it, so you can drag them out somewhere else
 - Shows a clock and CPU, GPU and RAM use
 - Opens over borderless games with a shortcut
+- Stays on your main monitor, or follows the one you're using
 
 Music works with any app that reports to the Windows media controls, such as Spotify or a
 browser tab.

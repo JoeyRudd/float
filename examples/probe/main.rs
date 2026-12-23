@@ -6,6 +6,8 @@
 //!     cargo run --release --example probe -- settings  # the settings window
 //!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
 //!     cargo run --release --example probe -- direct    # how game frames reach the screen, about 40 s
+//!     cargo run --release --example probe -- delay     # delay added to a game's frames, about 40 s
+//!     cargo run --release --example probe -- monitors  # needs a second monitor, about 20 s
 //!     cargo run --release --example probe -- measure   # RAM and CPU, about 70 s
 //!     cargo run --release --example probe -- shots DIR # one .bmp per state
 //!
@@ -43,7 +45,7 @@ use windows::Win32::System::WindowsProgramming::QueryProcessCycleTime;
 use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{BOOL, w};
 
 const BACK: u32 = 0x7d898b;
 /// Ids Float gives its two shortcuts.
@@ -929,6 +931,153 @@ fn direct() -> bool {
     r.0
 }
 
+/// The delay Float adds to a game, borderless and with the screen to itself.
+fn delay() -> bool {
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let mut r = Report(true);
+    println!("{:<38} {:>8} {:>8} {:>8}", "", "median", "95%", "frames");
+    for exclusive in [false, true] {
+        for (state, float, open) in [
+            ("without Float", false, false),
+            ("Float, nothing showing", true, false),
+            ("notch open", true, true),
+        ] {
+            let kind = if exclusive { "exclusive" } else { "borderless" };
+            let name = format!("{kind}, {state}");
+            let f = float.then(Float::start);
+            let hwnd = backdrop(0, 0, width, height, false);
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+            if unsafe { GetForegroundWindow() } != hwnd {
+                real_click();
+            }
+            wait(300);
+            match game::Game::new(hwnd, exclusive) {
+                Ok(game) => {
+                    // Give Float time to notice the game and hide.
+                    game.delays(2.0);
+                    if let (Some(f), true) = (&f, open) {
+                        f.hotkey(OPEN_OR_CLOSE);
+                    }
+                    game.delays(0.6);
+                    // It closes by itself after 4 s.
+                    let ms = game.delays(2.8);
+                    let at = |p: f64| ms.get((ms.len() as f64 * p) as usize).copied();
+                    let show = |v: Option<f64>| v.map_or("none".into(), |v| format!("{v:.2} ms"));
+                    println!(
+                        "{name:<38} {:>8} {:>8} {:>8}",
+                        show(at(0.5)),
+                        show(at(0.95)),
+                        ms.len()
+                    );
+                    let kept = unsafe { GetForegroundWindow() } == hwnd;
+                    r.line(kept, "game has focus", String::new());
+                    if exclusive {
+                        r.line(game.is_exclusive(), "game still owns the screen", String::new());
+                    }
+                    if let Some(f) = &f {
+                        let shown = unsafe { IsWindowVisible(f.host) }.as_bool();
+                        r.line(shown == open, "notch is as expected", String::new());
+                    }
+                }
+                Err(e) => r.line(false, &name, e.message()),
+            }
+            let _ = unsafe { DestroyWindow(hwnd) };
+            drop(f);
+            wait(500);
+        }
+    }
+    r.0
+}
+
+/// Every monitor's rectangle, the main one first.
+fn all_monitors() -> Vec<RECT> {
+    unsafe extern "system" fn each(_: HMONITOR, _: HDC, r: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe { (*(out.0 as *mut Vec<RECT>)).push(*r) };
+        BOOL(1)
+    }
+    let mut all: Vec<RECT> = Vec::new();
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(each), LPARAM(&raw mut all as isize)) };
+    all.sort_by_key(|r| (r.left, r.top) != (0, 0));
+    all
+}
+
+/// A game on one monitor while another is in use, and following the monitor in use.
+fn monitors() -> bool {
+    let all = all_monitors();
+    let [main, side, ..] = all[..] else {
+        println!("skip needs a second monitor");
+        return true;
+    };
+    let mut r = Report(true);
+    let before = unsafe { GetForegroundWindow() };
+    let mut pointer = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut pointer) };
+    let size = |m: RECT| (m.right - m.left, m.bottom - m.top);
+    let app = |m: RECT| window(m.left + 60, m.top + 300, 600, 400, false, WS_OVERLAPPEDWINDOW);
+    let game = |m: RECT| backdrop(m.left, m.top, size(m).0, size(m).1, false);
+    let focus = |w: HWND| {
+        let _ = unsafe { SetForegroundWindow(w) };
+        let mut at = RECT::default();
+        let _ = unsafe { GetWindowRect(w, &mut at) };
+        let p = POINT { x: (at.left + at.right) / 2, y: (at.top + at.bottom) / 2 };
+        if unsafe { GetForegroundWindow() } != w {
+            point_at(p);
+            wait(50);
+            if unsafe { WindowFromPoint(p) } == w {
+                real_click();
+            }
+        }
+        wait(1500);
+        unsafe { GetForegroundWindow() == w }
+    };
+    let visible = |f: &Float| unsafe { IsWindowVisible(f.host) }.as_bool();
+    // Centred at the top of this monitor, give or take the OLED shift.
+    let on = |f: &Float, m: RECT| {
+        let mut n = RECT::default();
+        unsafe { GetWindowRect(f.host, &mut n).unwrap() };
+        let off = (n.left + n.right) / 2 - (m.left + m.right) / 2;
+        off.abs() <= 3 && (0..=3).contains(&(n.top - m.top)) && size(n).0 <= size(m).0
+    };
+
+    let f = Float::start();
+    r.line(on(&f, main), "starts on the main monitor", String::new());
+    let (g, a) = (game(main), app(side));
+    let ok = focus(g) && !visible(&f);
+    r.line(ok, "hides for a game on the main monitor", String::new());
+    let ok = focus(a) && !visible(&f);
+    r.line(ok, "stays hidden while the other monitor is used", String::new());
+    let _ = unsafe { DestroyWindow(g) };
+    wait(2800);
+    r.line(visible(&f), "comes back when that game closes", String::new());
+    let g = game(side);
+    let ok = focus(g) && visible(&f) && on(&f, main);
+    r.line(ok, "a game on the other monitor doesn't hide it", String::new());
+    let _ = unsafe { DestroyWindow(g) };
+    drop(f);
+    wait(500);
+
+    let f = Float::with(&Settings { show_on: ShowOn::InUse, ..Settings::default() });
+    let b = app(main);
+    r.line(focus(b) && on(&f, main), "follows to the main monitor", String::new());
+    r.line(focus(a) && on(&f, side), "follows to the other monitor", String::new());
+    let g = game(side);
+    let ok = focus(g) && on(&f, side) && !visible(&f);
+    r.line(ok, "hides for a game there", String::new());
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(700);
+    r.line(visible(&f) && on(&f, side), "the shortcut opens it there", String::new());
+    f.hotkey(CLOSE);
+    let ok = focus(b) && visible(&f) && on(&f, main);
+    r.line(ok, "and shows again on the main monitor", String::new());
+    for w in [a, b, g] {
+        let _ = unsafe { DestroyWindow(w) };
+    }
+    drop(f);
+    let _ = unsafe { SetForegroundWindow(before) };
+    point_at(pointer);
+    r.0
+}
+
 fn measure() -> bool {
     let f = Float::start();
     let handle = unsafe {
@@ -1062,10 +1211,14 @@ fn main() {
         Some("settings") => settings(),
         Some("files") => files(args.get(2)),
         Some("direct") => direct(),
+        Some("delay") => delay(),
+        Some("monitors") => monitors(),
         Some("measure") => measure(),
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
-            println!("use: probe check | live | settings | files | direct | measure | shots DIR");
+            println!(
+                "use: probe check | live | settings | files | direct | delay | monitors | measure | shots DIR"
+            );
             false
         }
     };

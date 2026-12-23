@@ -52,6 +52,10 @@ choices! {
     /// What shows while nothing is playing.
     Idle { #[default] Hide "hide" "Hide", Clock "clock" "Clock", Load "load" "PC load", }
 }
+choices! {
+    /// Which monitor the notch is on.
+    ShowOn { #[default] Main "main" "Main monitor", InUse "in use" "Monitor in use", }
+}
 choices! { OpenOn { #[default] Hover "hover" "Hovering", Click "click" "Clicking", } }
 
 impl Size {
@@ -175,6 +179,7 @@ pub struct Settings {
     pub bubbles: [Bubble; 2],
     pub idle: Idle,
     pub open_on: OpenOn,
+    pub show_on: ShowOn,
     pub dim: bool,
     pub shift: bool,
     pub games: bool,
@@ -193,6 +198,7 @@ impl Default for Settings {
             bubbles: [Bubble::Clock, Bubble::Load],
             idle: Idle::default(),
             open_on: OpenOn::default(),
+            show_on: ShowOn::default(),
             dim: true,
             shift: true,
             games: true,
@@ -215,8 +221,8 @@ impl Settings {
         let yes = |b: bool| if b { "yes" } else { "no" };
         format!(
             "theme = {}\naccent = {}\nsize = {}\nanimation = {}\nupper bubble = {}\n\
-             lower bubble = {}\nnothing playing = {}\nopen on = {}\ndim = {}\nshift = {}\n\
-             games = {}\nshortcut = {}\ntimer minutes = {}\n",
+             lower bubble = {}\nnothing playing = {}\nopen on = {}\nshow on = {}\ndim = {}\n\
+             shift = {}\ngames = {}\nshortcut = {}\ntimer minutes = {}\n",
             self.theme.key(),
             self.accent.key(),
             self.size.key(),
@@ -225,6 +231,7 @@ impl Settings {
             self.bubbles[1].key(),
             self.idle.key(),
             self.open_on.key(),
+            self.show_on.key(),
             yes(self.dim),
             yes(self.shift),
             yes(self.games),
@@ -264,6 +271,7 @@ impl Settings {
                 }
                 "nothing playing" => put(&mut s.idle, Idle::read(v)),
                 "open on" => put(&mut s.open_on, OpenOn::read(v)),
+                "show on" => put(&mut s.show_on, ShowOn::read(v)),
                 "dim" => put(&mut s.dim, yes(v)),
                 "shift" => put(&mut s.shift, yes(v)),
                 "games" => put(&mut s.games, yes(v)),
@@ -319,6 +327,7 @@ mod tests {
             bubbles: [Bubble::Mic, Bubble::Timer],
             idle: Idle::Load,
             open_on: OpenOn::Click,
+            show_on: ShowOn::InUse,
             dim: false,
             shift: false,
             games: false,

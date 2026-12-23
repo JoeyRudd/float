@@ -14,6 +14,7 @@ mod path;
 mod policy;
 mod prefs;
 mod render;
+mod screen;
 pub mod settings;
 mod startup;
 mod theme;

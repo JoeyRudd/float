@@ -35,7 +35,8 @@ use crate::load::Reader;
 use crate::media::{Ask, Media};
 use crate::model::{Event, Model, Song, name_of};
 use crate::render::{Renderer, Scene};
-use crate::settings::{Bubble, Key, OpenOn, Settings, Shortcut};
+use crate::screen::{Game, Screen};
+use crate::settings::{Bubble, Key, OpenOn, Settings, Shortcut, ShowOn};
 use crate::{drop, prefs};
 
 pub const HOST_CLASS: PCWSTR = w!("FloatHost");
@@ -109,6 +110,8 @@ const SHIFT_MS: u32 = 60_000;
 const SETTLE_MS: u32 = 500;
 /// Games often resize after they take focus, so look a second time.
 const GAME_MS: u32 = 1000;
+/// Nothing tells us when a game closes while another monitor is in use, so look.
+const GAME_BEHIND_MS: u32 = 2000;
 /// Music apps often stop for a moment between songs. Don't hide for that.
 const REST_MS: u32 = 700;
 const SHIFTS: [(i32, i32); 6] = [(0, 0), (1, 0), (2, 1), (1, 2), (0, 1), (-1, 0)];
@@ -124,6 +127,7 @@ struct App {
     /// Exists only while PC load is on screen.
     load: Option<Reader>,
     born: Instant,
+    screen: Screen,
     scale: f64,
     animate: bool,
     /// Pointer is over the notch.
@@ -231,6 +235,7 @@ pub fn run(in_tray: bool) -> Result<()> {
             audio: Audio::new(host.0 as isize, audio_changed).ok(),
             load: None,
             born: Instant::now(),
+            screen: Screen::main(),
             scale: 1.0,
             animate: true,
             inside: false,
@@ -340,56 +345,6 @@ unsafe extern "system" fn foreground_changed(
     });
 }
 
-/// Whether the window in front covers the whole main monitor as games do.
-fn game_in_front() -> bool {
-    unsafe {
-        let front = GetForegroundWindow();
-        if front.is_invalid() {
-            return false;
-        }
-        let mut name = [0u16; 64];
-        let n = GetClassNameW(front, &mut name) as usize;
-        let name = String::from_utf16_lossy(&name[..n]);
-        let shell = [
-            "Progman",
-            "WorkerW",
-            "Shell_TrayWnd",
-            "XamlExplorerHostIslandWindow",
-            "Windows.UI.Core.CoreWindow",
-            "FloatHost",
-        ];
-        if shell.contains(&name.as_str()) {
-            return false;
-        }
-        let mut r = RECT::default();
-        if GetWindowRect(front, &mut r).is_err() {
-            return false;
-        }
-        let m = monitor().0;
-        // Ordinary windows can be as big as the screen too, or a little bigger. They have
-        // a title bar, which games leave out, so only an exact fit counts for those.
-        let style = GetWindowLongW(front, GWL_STYLE) as u32;
-        if style & WS_CAPTION.0 == WS_CAPTION.0 {
-            r == m && !IsZoomed(front).as_bool()
-        } else {
-            r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
-        }
-    }
-}
-
-/// The main monitor's rectangle and scale.
-fn monitor() -> (RECT, f64) {
-    unsafe {
-        let m = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info =
-            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(m, &mut info);
-        let (mut x, mut y) = (96, 96);
-        let _ = GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        (info.rcMonitor, x as f64 / 96.0)
-    }
-}
-
 impl App {
     fn now(&self) -> f64 {
         self.born.elapsed().as_secs_f64()
@@ -403,9 +358,20 @@ impl App {
         let _ = unsafe { KillTimer(Some(self.host), t as usize) };
     }
 
+    fn wanted_screen(&self) -> Screen {
+        match self.model.settings.show_on {
+            ShowOn::Main => Screen::main(),
+            ShowOn::InUse => self.screen.in_use(),
+        }
+    }
+
     /// Start again for the current monitor, scale and graphics device.
     fn rebuild(&mut self) -> Result<()> {
-        self.scale = monitor().1 * self.model.settings.size.zoom();
+        self.screen = self.wanted_screen();
+        let m = self.screen.area;
+        // A narrow monitor at a high scale may not have room for the full size.
+        let most = (m.right - m.left) as f64 / WIN_W;
+        self.scale = (self.screen.scale * self.model.settings.size.zoom()).min(most.max(0.5));
         let mut on = BOOL(1);
         let _ = unsafe {
             SystemParametersInfoW(
@@ -437,7 +403,7 @@ impl App {
     }
 
     fn place(&self) {
-        let (m, _) = monitor();
+        let m = self.screen.area;
         let (w, h) = ((WIN_W * self.scale).round() as i32, (WIN_H * self.scale).round() as i32);
         let (dx, dy) = SHIFTS[self.shift];
         let x = m.left + (m.right - m.left - w) / 2 + dx;
@@ -632,7 +598,8 @@ impl App {
         let new = &self.model.settings;
         // Without a place to save, the choice still holds until Float quits.
         let _ = new.save();
-        let (shortcut, size) = (new.shortcut != old.shortcut, new.size != old.size);
+        let shortcut = new.shortcut != old.shortcut;
+        let place = new.size != old.size || new.show_on != old.show_on;
         if new.shift != old.shift {
             if new.shift && self.shown {
                 self.after(Timer::Shift, SHIFT_MS);
@@ -646,8 +613,9 @@ impl App {
             self.use_shortcut();
             self.show_tray(NIM_MODIFY);
         }
-        if size {
+        if place {
             let _ = self.rebuild();
+            self.check_game();
         }
         if show {
             self.peek()
@@ -1033,7 +1001,20 @@ impl App {
     }
 
     fn check_game(&mut self) {
-        let game = game_in_front();
+        if !self.wanted_screen().is(&self.screen) {
+            if self.in_use() {
+                // Don't pull it away from the pointer.
+                self.after(Timer::Game, GAME_MS);
+            } else {
+                let _ = self.rebuild();
+                self.refresh();
+            }
+        }
+        let found = self.screen.game();
+        if found == Game::Behind {
+            self.after(Timer::Game, GAME_BEHIND_MS);
+        }
+        let game = found != Game::None;
         if game != self.model.game {
             self.model.game = game;
             self.model.event = None;
@@ -1352,6 +1333,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE if hwnd_is_host(hwnd) => with(|a| {
             let _ = a.rebuild();
             a.refresh();
+            a.after(Timer::Game, GAME_MS);
         }),
         _ => {
             let restarted = with(|a| {
