@@ -3,6 +3,7 @@ name = "float"
 version = "0.1.0"
 edition = "2024"
 description = "A floating dynamic notch for Windows desktops"
+license = "MIT"
 publish = false
 
 [dependencies]

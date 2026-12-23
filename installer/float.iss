@@ -1,4 +1,4 @@
-; Builds target\float-setup.exe with Inno Setup 6. See "Installer" in the README.
+; Builds target\float-setup.exe with Inno Setup 6. See "Build it" in the README.
 
 #define Exe "..\target\release\float.exe"
 
