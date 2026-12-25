@@ -7,11 +7,15 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Interface, Result, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::art::{Art, SIDE};
-use crate::layout::{BUTTONS, Button, Content, VOLUME, seek_bar};
+use crate::arrange::{Arrange, Control, Look};
+use crate::art::Art;
+use crate::layout::{
+    Button, Content, Rect, VOLUME, beside, buttons, corner, frame, seek_bar, volume_bar,
+};
 use crate::model::{Model, clock, name_of};
 use crate::path::{self, Cmd};
-use crate::settings::{Bubble, READINGS};
+use crate::pieces::{Piece, Step};
+use crate::settings::READINGS;
 use crate::theme::Palette;
 
 const PREV: &str = "M18 6v12l-9-6zM6 6h2v12H6z";
@@ -115,45 +119,27 @@ pub struct Canvas<'a> {
 
 impl Canvas<'_> {
     pub fn draw(&self, what: Content, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
-        let song = m.song.as_ref();
-        let title = song.map_or("Nothing playing", |s| &s.title);
         let (w, h) = what.size();
-        let (w, mid) = (w as f32, h as f32 / 2.0);
+        let (w, h) = (w as f32, h as f32);
+        let mid = h / 2.0;
         unsafe { self.dc.SetTransform(&self.base) };
         match what {
-            Content::Clock => {
-                self.text(&[span(&m.time, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
+            Content::Piece(p, step) => {
+                self.piece(p, step, m, now, ptr)?;
+                self.picked(p, w, h, m)
             }
-            Content::Load(_) => {
-                let parts = readings(m);
-                let mut widths = Vec::new();
-                for (k, v) in &parts {
-                    widths.push(self.measure(&self.pair(k, v, 14.0))?);
-                }
-                let gaps = 14.0 * (parts.len() - 1) as f32;
-                let mut x = (w - widths.iter().sum::<f32>() - gaps) / 2.0;
-                for (width, (k, v)) in widths.iter().zip(&parts) {
-                    self.text(&self.pair(k, v, 14.0), At::Left(x), mid)?;
-                    x += width + 14.0;
-                }
-                Ok(())
+            Content::Pill(p, _) => {
+                self.pill(p, m, now)?;
+                self.picked(p, w, h, m)
             }
-            Content::Timer | Content::SideTimer => {
-                let left = clock(m.timer_left(now).ceil());
-                self.text(&[span(&left, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
+            Content::Hole(..) => {
+                self.ring([0.0, 0.0, w, h, corner(h as f64) as f32], -2.0, 2.0, self.look.track)
             }
-            Content::Play => {
-                self.cover(song.and_then(|s| s.art.as_deref()), 36.0)?;
-                self.fitted(&[span(title, 14.0, 600, self.look.text)], 46.0, mid, 134.0)
-            }
-            Content::Full => self.full(m, now, ptr),
+            Content::Bar(_) => self.arranging(m, false, now, ptr),
+            Content::Panel(_) => self.arranging(m, true, now, ptr),
             Content::Volume => {
                 let volume = m.levels.volume.unwrap_or(0);
-                self.icon(SPEAKER, 12.0, 9.0, 18.0, self.look.text, true)?;
-                self.icon(SPEAKER, 12.0, 9.0, 18.0, self.look.text, false)?;
-                if volume > 0 {
-                    self.icon(WAVES, 12.0, 9.0, 18.0, self.look.text, false)?;
-                }
+                self.speaker(m, 12.0, 9.0)?;
                 self.bar(
                     VOLUME.l as f32,
                     16.0,
@@ -165,7 +151,6 @@ impl Canvas<'_> {
                 self.text(&[span(&v, 14.0, 600, self.look.text)], At::Right(232.0), mid)
             }
             Content::Mic => {
-                let muted = m.levels.mic_muted == Some(true);
                 let label = match m.levels.mic_muted {
                     Some(true) => "Mic muted",
                     Some(false) => "Mic live",
@@ -173,11 +158,7 @@ impl Canvas<'_> {
                 };
                 let label = [span(label, 14.0, 600, self.look.text)];
                 let x = (w - self.measure(&label)? - 26.0) / 2.0;
-                let tint = if muted { self.look.red } else { self.look.text };
-                self.icon(MIC, x, 9.0, 18.0, tint, false)?;
-                if muted {
-                    self.icon(SLASH, x, 9.0, 18.0, tint, false)?;
-                }
+                self.mic(m, x, 9.0, 18.0)?;
                 self.text(&label, At::Left(x + 26.0), mid)
             }
             Content::File => {
@@ -195,27 +176,127 @@ impl Canvas<'_> {
                 self.text(&[span(&a, 14.0, 600, self.look.text)], middle, 27.0)?;
                 self.text(&[span(&b, 13.0, 500, self.look.muted)], middle, 46.0)
             }
-            Content::Held | Content::HeldOpen => {
-                let size = if what == Content::Held { 18.0 } else { 22.0 };
-                let at = (w - size) / 2.0;
-                self.icon(PAPER, at, at, size, self.look.text, false)
-            }
             Content::Done => {
                 let done = [span("Time’s up", 14.0, 600, self.look.text)];
                 self.text(&done, At::Middle(w / 2.0), mid)
             }
-            Content::Output => {
-                let tint = if m.levels.can_switch { self.look.text } else { self.look.muted };
-                self.icon(
-                    if m.levels.headphones { PHONES } else { BOX },
-                    9.0,
-                    9.0,
-                    18.0,
-                    tint,
-                    false,
-                )
+            Content::Output => self.output(m, 9.0, 9.0, 18.0),
+        }
+    }
+
+    /// Marks the piece that the bar under the notch is about.
+    fn picked(&self, p: Piece, w: f32, h: f32, m: &Model) -> Result<()> {
+        if m.arrange.as_ref().and_then(|a| a.picked) != Some(p) {
+            return Ok(());
+        }
+        self.ring([0.0, 0.0, w, h, corner(h as f64) as f32], -2.0, 2.0, self.look.chosen)
+    }
+
+    fn speaker(&self, m: &Model, x: f32, y: f32) -> Result<()> {
+        self.icon(SPEAKER, x, y, 18.0, self.look.text, true)?;
+        self.icon(SPEAKER, x, y, 18.0, self.look.text, false)?;
+        if m.levels.volume.unwrap_or(0) > 0 {
+            self.icon(WAVES, x, y, 18.0, self.look.text, false)?;
+        }
+        Ok(())
+    }
+
+    fn mic(&self, m: &Model, x: f32, y: f32, size: f32) -> Result<()> {
+        let muted = m.levels.mic_muted == Some(true);
+        let tint = if muted { self.look.red } else { self.look.text };
+        self.icon(MIC, x, y, size, tint, false)?;
+        if muted {
+            self.icon(SLASH, x, y, size, tint, false)?;
+        }
+        Ok(())
+    }
+
+    fn output(&self, m: &Model, x: f32, y: f32, size: f32) -> Result<()> {
+        let tint = if m.levels.can_switch { self.look.text } else { self.look.muted };
+        self.icon(if m.levels.headphones { PHONES } else { BOX }, x, y, size, tint, false)
+    }
+
+    /// A piece of the closed notch.
+    fn pill(&self, piece: Piece, m: &Model, now: f64) -> Result<()> {
+        let what = Content::Pill(piece, m.settings.readings());
+        let (w, mid) = (what.size().0 as f32, 18.0);
+        let strong = |text: &str| {
+            self.text(&[span(text, 14.0, 600, self.look.text)], At::Middle(w / 2.0), mid)
+        };
+        match piece {
+            Piece::Music => {
+                self.picture(what, m)?;
+                let title = m.song.as_ref().map_or("Nothing playing", |s| &s.title);
+                let x = beside(what, m.aspect()) as f32;
+                self.fitted(&[span(title, 14.0, 600, self.look.text)], x, mid, 180.0 - x)
             }
-            Content::Bubble(Bubble::Load) => match &readings(m)[..] {
+            Piece::Clock => strong(&m.time),
+            Piece::Timer => strong(&clock(m.timer_left(now).ceil())),
+            Piece::Load => {
+                let parts = readings(m);
+                let mut widths = Vec::new();
+                for (k, v) in &parts {
+                    widths.push(self.measure(&self.pair(k, v, 14.0))?);
+                }
+                let gaps = 14.0 * (parts.len() - 1) as f32;
+                let mut x = (w - widths.iter().sum::<f32>() - gaps) / 2.0;
+                for (width, (k, v)) in widths.iter().zip(&parts) {
+                    self.text(&self.pair(k, v, 14.0), At::Left(x), mid)?;
+                    x += width + 14.0;
+                }
+                Ok(())
+            }
+            Piece::Volume => {
+                self.speaker(m, 11.0, 9.0)?;
+                let v = number(m.levels.volume.map(|v| v as u32));
+                self.text(&[span(&v, 14.0, 600, self.look.text)], At::Middle(46.0), mid)
+            }
+            Piece::Mic => self.mic(m, 9.0, 9.0, 18.0),
+            Piece::Output => self.output(m, 9.0, 9.0, 18.0),
+            Piece::Files => self.icon(PAPER, 9.0, 9.0, 18.0, self.look.text, false),
+        }
+    }
+
+    /// A piece of the open notch.
+    fn piece(&self, p: Piece, step: Step, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
+        let (w, h) = p.size(step);
+        let (w, mid) = (w as f32, h as f32 / 2.0);
+        // An icon, and in the wider size what it means.
+        let labelled = |words: &str, icon: &dyn Fn(f32, f32, f32) -> Result<()>| {
+            if step == Step::Small {
+                return icon((w - 22.0) / 2.0, 15.0, 22.0);
+            }
+            let words = [span(words, 14.0, 600, self.look.text)];
+            let room = self.measure(&words)?.min(80.0);
+            let x = (w - room - 26.0) / 2.0;
+            icon(x, 17.0, 18.0)?;
+            self.fitted(&words, x + 26.0, mid, 80.5)
+        };
+        match (p, step) {
+            (Piece::Music, _) => self.music(step, m, now, ptr),
+            (Piece::Clock | Piece::Timer, Step::Small) => {
+                let value = words(p, m, now).1;
+                let size = if value.len() > 5 { 13.0 } else { 16.0 };
+                self.text(&[span(&value, size, 600, self.look.text)], At::Middle(w / 2.0), mid)
+            }
+            (Piece::Clock | Piece::Timer, Step::Medium) => {
+                let (label, value) = words(p, m, now);
+                self.bubble(&label, &value)
+            }
+            (Piece::Clock | Piece::Timer, Step::Large) => {
+                let (label, value) = words(p, m, now);
+                self.text(&[span(&label, 13.0, 500, self.look.muted)], At::Left(16.0), 41.0)?;
+                self.text(&[span(&value, 24.0, 600, self.look.text)], At::Left(16.0), 67.0)
+            }
+            (Piece::Load, Step::Small) => match readings(m).first() {
+                Some((k, v)) => {
+                    let x = At::Middle(w / 2.0);
+                    self.text(&[span(k, 12.0, 500, self.look.muted)], x, 17.0)?;
+                    self.text(&[span(v, 14.0, 600, self.look.text)], x, 34.0)
+                }
+                None => Ok(()),
+            },
+            (Piece::Load, Step::Medium) => match &readings(m)[..] {
                 [(k, v)] => self.bubble(k, v),
                 [a, b] => {
                     self.text(&self.pair(a.0, &a.1, 13.0), At::Left(16.0), mid)?;
@@ -231,7 +312,7 @@ impl Canvas<'_> {
                     Ok(())
                 }
             },
-            Content::Tall(Bubble::Load) => {
+            (Piece::Load, Step::Large) => {
                 let parts = readings(m);
                 let top = mid - 13.0 * (parts.len() - 1) as f32;
                 for (i, (k, v)) in parts.iter().enumerate() {
@@ -241,16 +322,222 @@ impl Canvas<'_> {
                 }
                 Ok(())
             }
-            Content::Bubble(b) => {
-                let (label, value) = words(b, m, now);
-                self.bubble(&label, &value)
+            (Piece::Volume, _) => {
+                let (bar, volume) = (volume_bar(step), m.levels.volume.unwrap_or(0));
+                self.speaker(m, 16.0, 17.0)?;
+                let done = volume as f32 / 100.0;
+                self.bar(bar.l as f32, 24.0, bar.w as f32, done, self.look.text)?;
+                if step == Step::Small {
+                    return Ok(());
+                }
+                let v = volume.to_string();
+                self.text(&[span(&v, 16.0, 600, self.look.text)], At::Right(w - 16.0), mid)
             }
-            Content::Tall(b) => {
-                let (label, value) = words(b, m, now);
-                self.text(&[span(&label, 13.0, 500, self.look.muted)], At::Left(16.0), 41.0)?;
-                self.text(&[span(&value, 24.0, 600, self.look.text)], At::Left(16.0), 67.0)
+            (Piece::Mic, _) => {
+                let words = match m.levels.mic_muted {
+                    Some(true) => "Muted",
+                    Some(false) => "Mic live",
+                    None => "No mic",
+                };
+                labelled(words, &|x, y, size| self.mic(m, x, y, size))
+            }
+            (Piece::Output, _) => {
+                let words = if m.levels.headphones { "Headphones" } else { "Speakers" };
+                labelled(words, &|x, y, size| self.output(m, x, y, size))
+            }
+            (Piece::Files, _) => {
+                let none = m.held.is_empty();
+                let words = if none { "No files".into() } else { name_of(&m.held) };
+                let tint = if none { self.look.muted } else { self.look.text };
+                labelled(&words, &|x, y, size| self.icon(PAPER, x, y, size, tint, false))
             }
         }
+    }
+
+    /// The cover, either blended into the left end or all of it in a frame of its own.
+    fn picture(&self, what: Content, m: &Model) -> Result<()> {
+        let art = m.song.as_ref().and_then(|s| s.art.as_deref());
+        let Some(aspect) = m.aspect() else { return self.cover(art, what.size().1 as f32) };
+        let (l, tall) = frame(what);
+        let top = (what.size().1 - tall) / 2.0;
+        let top = if what == Content::Piece(Piece::Music, Step::Medium) { l } else { top };
+        let (l, t, w, h) = (l as f32, top as f32, (tall * aspect) as f32, tall as f32);
+        // One wider than there is room for is lower instead.
+        let low = art.map_or(h, |a| h.min(w / a.aspect() as f32));
+        let r = if h > 40.0 { 8.0 } else { 5.0 };
+        self.inside([l, t + (h - low) / 2.0, w, low, r], || match art {
+            Some(a) => self.image(a, [0.0, 0.0, a.width as f32, a.height as f32], w, low),
+            None => self.cover(None, w.max(low)),
+        })
+    }
+
+    fn music(&self, step: Step, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
+        let what = Content::Piece(Piece::Music, step);
+        let song = m.song.as_ref();
+        self.picture(what, m)?;
+        let whole = m.aspect().is_some();
+        let x = beside(what, m.aspect()) as f32;
+        let title = song.map_or("Nothing playing", |s| &s.title);
+        let artist = song.map_or("Play something to see it here", |s| &s.artist);
+        let all = buttons(step, whole);
+        let (size, top, end) = match step {
+            Step::Small => (14.0, 26.0, all[0].1.l as f32),
+            Step::Medium => (16.0, 25.0, 258.0),
+            Step::Large => (17.0, 23.0, all[0].1.l as f32 - 8.0),
+        };
+        self.fitted(&[span(title, size, 600, self.look.text)], x, top, end - x)?;
+        if step != Step::Small {
+            let artist = [span(artist, 13.0, 500, self.look.muted)];
+            self.fitted(&artist, x, top + 20.0, end - x)?;
+        }
+        for (b, r) in all {
+            self.button(b, r, m, ptr)?;
+        }
+        let Some(song) = song.filter(|s| s.length > 0.0 && step == Step::Large) else {
+            return Ok(());
+        };
+        let (at, bar) = (song.position(now), seek_bar(song.length, m.aspect()));
+        self.text(&[span(&clock(at), 13.0, 500, self.look.muted)], At::Left(x), 88.0)?;
+        let done = (at / song.length) as f32;
+        self.bar(bar.l as f32, 86.0, bar.w as f32, done, m.accent())?;
+        self.text(&[span(&clock(song.length), 13.0, 500, self.look.muted)], At::Right(464.0), 88.0)
+    }
+
+    fn button(&self, b: Button, r: Rect, m: &Model, ptr: &Pointer) -> Result<()> {
+        let tint = if m.song.is_some() { self.look.text } else { self.look.track };
+        let (d, size) = match b {
+            Button::Prev => (PREV, 20.0),
+            Button::Next => (NEXT, 20.0),
+            Button::Toggle if m.playing() => (PAUSE, 26.0),
+            Button::Toggle => (PLAY, 26.0),
+        };
+        let (cx, cy) = r.middle();
+        let (cx, cy) = (cx as f32, cy as f32);
+        let mut shrink = 1.0;
+        if m.song.is_some() && ptr.over == Some(b) {
+            if ptr.down {
+                shrink = 0.92;
+            }
+            let radius = 22.0 * shrink;
+            let point = Vector2 { x: cx, y: cy };
+            let circle = D2D1_ELLIPSE { point, radiusX: radius, radiusY: radius };
+            unsafe { self.dc.FillEllipse(&circle, &self.brush(self.look.hover)?) };
+        }
+        let size = size * shrink;
+        self.icon(d, cx - size / 2.0, cy - size / 2.0, size, tint, true)
+    }
+
+    /// The bar or the panel under a notch that is being arranged.
+    fn arranging(&self, m: &Model, panel: bool, now: f64, ptr: &Pointer) -> Result<()> {
+        let Some(a) = &m.arrange else { return Ok(()) };
+        let s = &m.settings;
+        let words = |text: &str, size, weight, ink, x, y| {
+            self.text(&[span(text, size, weight, ink)], At::Left(x), y)
+        };
+        if panel {
+            words("Arrange notch", 17.0, 600, self.look.text, 20.0, 30.0)?;
+            self.fill(20.0, 246.0, 660.0, 1.0, 0.0, self.look.hover)?;
+            words("Hide until I point at it", 14.0, 500, self.look.text, 20.0, 265.0)?;
+            let note = "Touch the top middle of the screen with your mouse to bring it back";
+            words(note, 12.0, 500, self.look.muted, 20.0, 283.0)?;
+        } else if let Some(hint) = a.hint(s) {
+            let middle = At::Middle(a.bench(s).bar.w as f32 / 2.0);
+            return self.text(&[span(hint, 13.0, 500, self.look.text)], middle, 22.0);
+        } else if let Some(p) = a.picked {
+            words(p.label(), 14.0, 600, self.look.text, 16.0, 22.0)?;
+        }
+        let all = a.controls(s, panel);
+        // What joins a few choices up goes behind all of them.
+        let joined = |a: &Control, b: &Control| {
+            let both = [a, b].iter().all(|c| matches!(c.look, Look::Choice(_)));
+            both && a.at.l + a.at.w == b.at.l
+        };
+        for group in all.chunk_by(joined).filter(|g| g.len() > 1) {
+            let (a, b) = (group[0].at, group[group.len() - 1].at);
+            let [l, t, w, h, r] = [a.l, a.t, b.l + b.w - a.l, a.h, a.r].map(|v| v as f32);
+            self.fill(l - 2.0, t - 2.0, w + 4.0, h + 4.0, r + 2.0, self.look.hover)?;
+        }
+        for c in all {
+            self.control(a, &c, m, now, ptr)?;
+        }
+        Ok(())
+    }
+
+    fn control(&self, a: &Arrange, c: &Control, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
+        let [l, t, w, h] = [c.at.l, c.at.t, c.at.w, c.at.h].map(|v| v as f32);
+        let r = c.at.r as f32;
+        let (look, over) = (self.look, a.over == Some(c.what));
+        let mid = t + h / 2.0;
+        let word = |x: f32, weight, ink| {
+            self.text(&[span(c.label, 13.0, weight, ink)], At::Middle(x), mid)
+        };
+        match c.look {
+            Look::Choice(on) => {
+                if on {
+                    self.fill(l, t, w, h, r, look.chosen)?;
+                }
+                let ink = if on { look.window } else { look.text };
+                word(l + w / 2.0, if on { 600 } else { 500 }, ink)
+            }
+            Look::Pick(on) => {
+                let (back, ink) =
+                    if on { (look.chosen, look.window) } else { (look.hover, look.text) };
+                self.fill(l, t, w, h, r, back)?;
+                self.icon(if on { TICK } else { PLUS }, l + 7.0, mid - 7.0, 14.0, ink, false)?;
+                word(l + w / 2.0 + 9.0, if on { 600 } else { 500 }, ink)
+            }
+            Look::Plain => {
+                if over {
+                    self.fill(l, t, w, h, r, look.hover)?;
+                }
+                word(l + w / 2.0, 500, look.text)
+            }
+            Look::Main => {
+                self.fill(l, t, w, h, r, look.chosen)?;
+                word(l + w / 2.0, 600, look.window)
+            }
+            Look::Switch(on) => {
+                let (back, knob, at) = if on {
+                    (look.chosen, look.window, 26.0)
+                } else {
+                    (look.track, look.muted, 10.0)
+                };
+                self.fill(l + 2.0, mid - 10.0, 36.0, 20.0, 10.0, back)?;
+                self.fill(l + at - 4.0, mid - 6.0, 12.0, 12.0, 6.0, knob)
+            }
+            Look::Tile(free) => {
+                let ink = if free { look.text } else { look.muted };
+                let name = [span(c.label, 12.0, 500, ink)];
+                self.text(&name, At::Middle(l + w / 2.0), t + h + 13.0)?;
+                let line = if over { look.muted } else { look.track };
+                if free {
+                    self.tile(c, m, now, ptr)?;
+                }
+                self.ring([l, t, w, h, r], -1.0, 1.0, line)
+            }
+        }
+    }
+
+    /// A piece in the panel, as it looks in the notch.
+    fn tile(&self, c: &Control, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
+        let crate::arrange::Do::Shelf(piece) = c.what else { return Ok(()) };
+        let [l, t, w, h, r] = [c.at.l, c.at.t, c.at.w, c.at.h, c.at.r].map(|v| v as f32);
+        self.inside([l, t, w, h, r], || {
+            let moved = Matrix3x2 { m11: 1.0, m12: 0.0, m21: 0.0, m22: 1.0, m31: l, m32: t };
+            let here = Canvas { base: moved * self.base, ..*self };
+            unsafe { here.dc.SetTransform(&here.base) };
+            match piece {
+                // Even its small size is too wide.
+                Piece::Music => {
+                    here.cover(m.song.as_ref().and_then(|s| s.art.as_deref()), 52.0)?;
+                    let icon = if m.playing() { PAUSE } else { PLAY };
+                    here.icon(icon, 60.0, 14.0, 24.0, self.look.text, true)?;
+                    here.icon(NEXT, 96.0, 16.0, 20.0, self.look.text, true)
+                }
+                Piece::Volume => here.piece(piece, Step::Small, m, now, ptr),
+                _ => here.piece(piece, Step::Medium, m, now, ptr),
+            }
+        })
     }
 
     /// A bubble with a quiet label on the left and a value on the right.
@@ -278,46 +565,6 @@ impl Canvas<'_> {
             text = format!("{front}…{back}{end}");
         }
         Ok(text)
-    }
-
-    fn full(&self, m: &Model, now: f64, ptr: &Pointer) -> Result<()> {
-        let song = m.song.as_ref();
-        self.cover(song.and_then(|s| s.art.as_deref()), 112.0)?;
-        let title = song.map_or("Nothing playing", |s| &s.title);
-        let artist = song.map_or("Play something to see it here", |s| &s.artist);
-        self.fitted(&[span(title, 17.0, 600, self.look.text)], 132.0, 23.0, 192.0)?;
-        self.fitted(&[span(artist, 13.0, 500, self.look.muted)], 132.0, 43.0, 192.0)?;
-        let tint = if song.is_some() { self.look.text } else { self.look.track };
-        for (b, r) in BUTTONS {
-            let (d, size) = match b {
-                Button::Prev => (PREV, 20.0),
-                Button::Next => (NEXT, 20.0),
-                Button::Toggle if m.playing() => (PAUSE, 26.0),
-                Button::Toggle => (PLAY, 26.0),
-            };
-            let (cx, cy) = ((r.l + r.w / 2.0) as f32, (r.t + r.h / 2.0) as f32);
-            let mut shrink = 1.0;
-            if song.is_some() && ptr.over == Some(b) {
-                if ptr.down {
-                    shrink = 0.92;
-                }
-                let radius = 22.0 * shrink;
-                let circle = D2D1_ELLIPSE {
-                    point: Vector2 { x: cx, y: cy },
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                unsafe { self.dc.FillEllipse(&circle, &self.brush(self.look.hover)?) };
-            }
-            let size = size * shrink;
-            self.icon(d, cx - size / 2.0, cy - size / 2.0, size, tint, true)?;
-        }
-        let Some(song) = song.filter(|s| s.length > 0.0) else { return Ok(()) };
-        let (at, bar) = (song.position(now), seek_bar(song.length));
-        self.text(&[span(&clock(at), 13.0, 500, self.look.muted)], At::Left(132.0), 88.0)?;
-        let done = (at / song.length) as f32;
-        self.bar(bar.l as f32, 86.0, bar.w as f32, done, m.accent())?;
-        self.text(&[span(&clock(song.length), 13.0, 500, self.look.muted)], At::Right(454.0), 88.0)
     }
 
     pub fn brush(&self, rgb: u32) -> Result<ID2D1SolidColorBrush> {
@@ -533,13 +780,20 @@ impl Canvas<'_> {
         })
     }
 
-    /// Album art at the left end, or a plain tile without any.
+    /// The middle of the album art as a square at the left end, or a plain tile without any.
     pub fn cover(&self, art: Option<&Art>, size: f32) -> Result<()> {
-        let to = D2D_RECT_F { left: 0.0, top: 0.0, right: size, bottom: size };
         let Some(art) = art else {
+            let to = D2D_RECT_F { left: 0.0, top: 0.0, right: size, bottom: size };
             unsafe { self.dc.FillRectangle(&to, &self.brush(self.look.hover)?) };
             return Ok(());
         };
+        let (w, h) = (art.width as f32, art.height as f32);
+        let side = w.min(h);
+        self.image(art, [(w - side) / 2.0, (h - side) / 2.0, side, side], size, size)
+    }
+
+    /// Part of a picture, drawn from the top left corner at a size.
+    fn image(&self, art: &Art, [x, y, from_w, from_h]: [f32; 4], w: f32, h: f32) -> Result<()> {
         let look = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -549,12 +803,14 @@ impl Canvas<'_> {
             dpiY: 96.0,
             ..Default::default()
         };
+        let to = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
+        let from = D2D_RECT_F { left: x, top: y, right: x + from_w, bottom: y + from_h };
         unsafe {
-            let side = D2D_SIZE_U { width: SIDE, height: SIDE };
+            let size = D2D_SIZE_U { width: art.width, height: art.height };
             let pixels = Some(art.pixels.as_ptr().cast());
-            let picture = self.dc.CreateBitmap(side, pixels, SIDE * 4, &look)?;
+            let picture = self.dc.CreateBitmap(size, pixels, art.width * 4, &look)?;
             let smooth = D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
-            self.dc.DrawBitmap(&picture, Some(&to), 1.0, smooth, None, None);
+            self.dc.DrawBitmap(&picture, Some(&to), 1.0, smooth, Some(&from), None);
         }
         Ok(())
     }
@@ -571,30 +827,17 @@ fn readings(m: &Model) -> Vec<(&'static str, String)> {
     all.zip(m.settings.load).filter(|(_, on)| *on).map(|((k, v), _)| (k, number(v))).collect()
 }
 
-/// The label and value of a bubble that has just one of each.
-fn words(what: Bubble, m: &Model, now: f64) -> (String, String) {
-    let (label, value) = match what {
-        Bubble::Clock => return (m.date.clone(), m.time.clone()),
-        Bubble::Timer => {
-            let label = match m.timer {
-                None => "Start",
-                Some(t) if t.running() => "Timer",
-                Some(_) => "Paused",
-            };
-            return (label.into(), clock(m.timer_left(now).ceil()));
-        }
-        Bubble::Mic => (
-            "Mic",
-            match m.levels.mic_muted {
-                Some(true) => "Muted",
-                Some(false) => "Live",
-                None => "None",
-            },
-        ),
-        // Drawn by themselves, or not at all.
-        Bubble::Load | Bubble::Off => ("", ""),
+/// The label and value of the clock or the timer.
+fn words(what: Piece, m: &Model, now: f64) -> (String, String) {
+    if what == Piece::Clock {
+        return (m.date.clone(), m.time.clone());
+    }
+    let label = match m.timer {
+        None => "Start",
+        Some(t) if t.running() => "Timer",
+        Some(_) => "Paused",
     };
-    (label.into(), value.into())
+    (label.into(), clock(m.timer_left(now).ceil()))
 }
 
 /// A whole number, or a dash while there is none.

@@ -34,14 +34,19 @@ The app itself, open and closed:
 
 ### Make it yours
 
-Pick a theme, an accent colour and a size. Choose what the two small bubbles show, or turn them off,
-which PC readings you see, and whether volume and mic changes pop up.
+Right click the notch and pick **Arrange notch**, then drag pieces in, out and around. There are
+eight: music, clock, PC load, timer, volume, mic, sound output and files. Most come in two or three
+sizes, and if something doesn't fit, the biggest piece shrinks to make room. The open and the closed
+notch each have their own pieces, and on the closed one you choose when each piece shows.
 
-| Look | Contents |
-| --- | --- |
-| ![Look settings: theme, accent and size](design/settings-look.png) | ![Contents settings: what the bubbles show](design/settings-contents.png) |
+- **Music cover:** blend it into the edge of the notch, or show the whole album cover or video picture.
+- **Hide until I point at it:** the notch stays out of sight until your mouse touches the top middle
+  of the screen.
+- **Look:** a theme, an accent colour and a size.
 
-<sub>Settings pictures are from the design prototype.</sub>
+![Look settings: theme, accent and size](design/settings-look.png)
+
+<sub>The settings picture is from the design prototype.</sub>
 
 ## Use it
 
@@ -53,7 +58,8 @@ It installs for your account only. Float isn't signed, so Windows may warn about
 | Open it | Hover over it, or press `Alt` + `` ` `` |
 | Close it | Move away, or press `Esc` |
 | Change the volume | Scroll over it |
-| Start a timer, open settings or quit | Right click the tray icon |
+| Move its pieces around | Right click it, then **Arrange notch** |
+| Start a timer, open settings or quit | Right click the notch or the tray icon |
 
 Closing the settings window leaves Float in the tray.
 
@@ -93,12 +99,13 @@ cargo run --release
 cargo test
 ```
 
-`cargo run --release --example probe -- check` tests the real app. It takes over the pointer
+`cargo run --release --example probe -- check` tests the real app, once you've quit the Float
+that's running. It takes over the pointer
 and part of the screen for a few seconds. The other modes are listed in
 `examples/probe/main.rs`.
 
-For the installer, do a release build, then run [Inno Setup 6](https://jrsoftware.org/isinfo.php)
-on `installer/float.iss`.
+To build Float and update the copy you have installed, run `.\update.ps1`. It makes the installer
+with [Inno Setup 6](https://jrsoftware.org/isinfo.php), restarts Float and keeps your settings.
 
 [BRIEF.md](BRIEF.md) is the original plan, and [design/prototype.html](design/prototype.html) is the
 design it follows. Open the prototype in a browser to try the notch on any computer.

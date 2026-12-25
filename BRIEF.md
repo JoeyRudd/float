@@ -38,9 +38,9 @@ Pixels at 100% scale. Top margin 8, centred. Size setting: 0.88, 1, 1.15.
 | Volume | 248 x 36, r18 | Output switch 36 x 36, gap 6 |
 | Mic | 132 x 36, r18 | |
 | File drop | 264 x 72, r24 | |
-| Open | 472 x 112, r24 | Two bubbles 132 x 52, r20, gap 8 |
+| Open | 622 x 112 by default | A grid of 10 x 2 cells of 62 x 52, gap 8. Pieces are r20, or r24 when two rows tall |
 
-Album art fills the full height of the left end. Clicks in the gaps must reach the app behind.
+Album art fills the full height of the left end, or all of it shows in a frame, by choice. Clicks in the gaps must reach the app behind.
 
 ## Motion
 
@@ -53,7 +53,8 @@ Album art fills the full height of the left end. Clicks in the gaps must reach t
 - Opens after 140 ms of hover, or on click if chosen. Closes 260 ms after leaving. Esc closes.
 - Volume, mic and file events show for about 1.6 s, then return to the previous state. They stay while the pointer is over them.
 - Scrolling over the notch changes volume.
-- With nothing playing: hide (default), clock or PC load. The top edge brings it back.
+- The person picks and drags the pieces of the open and the closed notch, and when each closed piece shows. The largest piece shrinks when something doesn't fit.
+- With nothing to show it hides (default). It can also hide until pointed at. The top edge brings it back.
 - Shows on the main monitor (default) or the monitor in use. A game only hides the notch on the monitor it fills, also while another monitor is in use.
 - OLED: after about 5 s without a change, text dims to 55%. The playing bars keep moving, unlike in the prototype, so Float doesn't look frozen. Position shifts by 1-2 px every few seconds in the prototype; use a much slower interval in the app.
 
@@ -72,6 +73,7 @@ Accent comes from album art by default, or Sand, Moss or Sky. Use it only for pr
 - Music: title, artist, art, previous, play/pause, next, seek
 - Volume, and switching between headphones and speakers
 - Mic mute
+- Arrange mode, on the notch itself
 - Timer
 - PC load: CPU, GPU, RAM
 - Clock

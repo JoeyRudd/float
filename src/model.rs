@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::art::Art;
+use crate::arrange::Arrange;
+use crate::art::{Art, WIDEST};
 use crate::audio::Levels;
-use crate::layout::{Extras, Plan, View};
+use crate::layout::{Plan, View};
 use crate::load::Load;
-use crate::settings::{Bubble, Idle, LONGEST, Settings, Theme};
+use crate::pieces::{Piece, Step, When};
+use crate::settings::{Cover, LONGEST, Settings, Theme};
 
 #[derive(Clone)]
 pub struct Song {
@@ -96,36 +98,79 @@ pub struct Model {
     pub quiet: bool,
     pub timer: Option<Countdown>,
     pub settings: Settings,
+    /// The pointer is at a notch that hides until then.
+    pub near: bool,
+    /// Only while the person is moving pieces around.
+    pub arrange: Option<Arrange>,
 }
 
 impl Model {
     pub fn view(&self) -> View {
+        if self.arrange.is_some() {
+            return View::Arrange;
+        }
         match self.event {
             Some(Event::Volume) => View::Volume,
             Some(Event::Mic) => View::Mic,
             Some(Event::File) => View::File,
             Some(Event::Done) => View::Done,
             None if self.open => View::Full,
-            None if self.game => View::Hide,
-            None if self.playing() => View::Play,
-            None if self.timer.is_some() => View::Timer,
-            None => match self.settings.idle {
-                Idle::Clock => View::Clock,
-                Idle::Load => View::Load,
-                Idle::Hide if !self.held.is_empty() => View::Held,
-                Idle::Hide => View::Hide,
-            },
+            None if self.game || self.rest().is_empty() => View::Hide,
+            None if self.settings.hide && !self.near => View::Hide,
+            None => View::Rest,
         }
     }
 
+    /// Whether the notch is out of sight while it is closed.
+    pub fn tucked(&self) -> bool {
+        self.settings.hide || self.rest().is_empty()
+    }
+
+    /// Whether a piece has something to say right now.
+    fn active(&self, piece: Piece) -> bool {
+        match piece {
+            Piece::Music => self.playing(),
+            Piece::Timer => self.timer.is_some(),
+            Piece::Files => !self.held.is_empty(),
+            Piece::Mic => self.levels.mic_muted == Some(true),
+            Piece::Clock | Piece::Load | Piece::Volume | Piece::Output => true,
+        }
+    }
+
+    /// The pieces of the closed notch that show right now.
+    fn rest(&self) -> Vec<Piece> {
+        let list = &self.settings.closed;
+        let busy = |p: Piece, when| match when {
+            When::Always => true,
+            When::Active => self.active(p),
+            When::Idle => false,
+        };
+        let idle = !list.iter().any(|p| busy(p.piece, p.when));
+        let shows = |when| when == When::Idle && idle;
+        list.iter().filter(|p| busy(p.piece, p.when) || shows(p.when)).map(|p| p.piece).collect()
+    }
+
     pub fn plan(&self) -> Plan {
+        let s = &self.settings;
+        let (open, rest) = match &self.arrange {
+            Some(_) => (s.open.clone(), s.closed.iter().map(|p| p.piece).collect()),
+            None => (s.open_holding(!self.held.is_empty()), self.rest()),
+        };
         Plan {
             view: self.view(),
-            extras: Extras { timer: self.timer.is_some(), file: !self.held.is_empty() },
-            bubbles: self.settings.bubbles,
-            readings: self.settings.load.iter().filter(|on| **on).count(),
+            open,
+            rest,
+            readings: s.readings(),
             length: self.length(),
+            aspect: self.aspect(),
+            bench: self.arrange.as_ref().map(|a| a.bench(s)),
         }
+    }
+
+    /// Width over height of the cover when all of it is shown. `None` when it blends in.
+    pub fn aspect(&self) -> Option<f64> {
+        let art = self.song.as_ref().and_then(|s| s.art.as_ref());
+        (self.settings.cover == Cover::Whole).then(|| art.map_or(1.0, |a| a.aspect()).min(WIDEST))
     }
 
     pub fn playing(&self) -> bool {
@@ -151,28 +196,34 @@ impl Model {
         !self.game || self.open
     }
 
-    fn shows(&self, bubble: Bubble) -> bool {
-        self.view() == View::Full && self.settings.bubbles.contains(&bubble)
+    /// Whether a piece is on screen.
+    pub fn shows(&self, piece: Piece) -> bool {
+        match self.view() {
+            View::Full => self.settings.open.iter().any(|p| p.piece == piece),
+            View::Rest => self.rest().contains(&piece),
+            // The panel has every piece.
+            View::Arrange => true,
+            _ => false,
+        }
     }
 
     pub fn shows_time(&self) -> bool {
-        self.view() == View::Clock || self.shows(Bubble::Clock)
+        self.shows(Piece::Clock)
     }
 
     pub fn shows_load(&self) -> bool {
-        self.view() == View::Load || self.shows(Bubble::Load)
+        self.shows(Piece::Load)
     }
 
     /// True while something on screen changes once a second.
     pub fn ticks(&self) -> bool {
-        let counting = self.timer.is_some_and(|t| t.running());
-        match self.view() {
-            View::Full => {
-                self.playing() && self.length() > 0.0 || counting && self.shows(Bubble::Timer)
-            }
-            View::Play | View::Timer => counting,
-            _ => false,
-        }
+        let counting = self.timer.is_some_and(|t| t.running()) && self.shows(Piece::Timer);
+        let large = |p: &crate::pieces::Placed| p.piece == Piece::Music && p.step == Step::Large;
+        let seeking = self.view() == View::Full
+            && self.playing()
+            && self.length() > 0.0
+            && self.settings.open.iter().any(large);
+        counting || seeking
     }
 
     pub fn start_timer(&mut self, now: f64) {
@@ -235,6 +286,7 @@ pub fn clock(secs: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pieces::resting;
 
     fn song() -> Song {
         Song {
@@ -254,18 +306,55 @@ mod tests {
     #[test]
     fn resting_view_follows_what_is_running() {
         let mut m = playing();
-        assert_eq!(m.view(), View::Play);
+        assert_eq!(m.rest(), [Piece::Music]);
         m.start_timer(0.0);
+        assert_eq!(m.rest(), [Piece::Music, Piece::Timer]);
         m.song.as_mut().unwrap().playing = false;
-        assert_eq!(m.view(), View::Timer);
+        assert_eq!(m.rest(), [Piece::Timer]);
         m.timer = None;
         assert_eq!(m.view(), View::Hide);
         m.hold(vec!["C:/brief.pdf".into()]);
-        assert_eq!(m.view(), View::Held);
-        m.settings.idle = Idle::Clock;
-        assert_eq!(m.view(), View::Clock);
-        assert!(m.plan().extras.file);
+        assert_eq!((m.view(), m.rest()), (View::Rest, vec![Piece::Files]));
         assert_eq!(Model::default().view(), View::Hide);
+    }
+
+    #[test]
+    fn idle_pieces_wait_for_the_others() {
+        let mut m = playing();
+        m.settings.closed.push(resting(Piece::Clock, When::Idle));
+        assert_eq!(m.rest(), [Piece::Music]);
+        m.song = None;
+        assert_eq!(m.rest(), [Piece::Clock]);
+        m.settings.closed.push(resting(Piece::Load, When::Always));
+        assert_eq!(m.rest(), [Piece::Load]);
+    }
+
+    #[test]
+    fn a_notch_told_to_hide_still_opens_and_gives_news() {
+        let mut m = playing();
+        m.settings.hide = true;
+        assert_eq!(m.view(), View::Hide);
+        assert!(!m.ticks());
+        m.event = Some(Event::Volume);
+        assert_eq!(m.view(), View::Volume);
+        m.event = None;
+        m.near = true;
+        assert_eq!(m.view(), View::Rest);
+        m.open = true;
+        assert_eq!(m.view(), View::Full);
+    }
+
+    #[test]
+    fn a_whole_cover_has_a_shape_and_a_blended_one_does_not() {
+        let mut m = playing();
+        assert_eq!(m.aspect(), None);
+        m.settings.cover = Cover::Whole;
+        assert_eq!(m.aspect(), Some(1.0));
+        let art = |width| Art { width, height: 100, pixels: vec![], accent: None };
+        m.song.as_mut().unwrap().art = Some(Arc::new(art(150)));
+        assert_eq!(m.aspect(), Some(1.5));
+        m.song.as_mut().unwrap().art = Some(Arc::new(art(400)));
+        assert_eq!(m.aspect(), Some(WIDEST));
     }
 
     #[test]
@@ -318,7 +407,7 @@ mod tests {
         assert!(!m.shows_time() && !m.shows_load());
         m.open = true;
         assert!(m.shows_time() && m.shows_load());
-        m.settings.bubbles = [Bubble::Mic, Bubble::Timer];
+        m.settings.open.truncate(1);
         assert!(!m.shows_time() && !m.shows_load());
     }
 

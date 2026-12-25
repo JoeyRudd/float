@@ -1,18 +1,25 @@
 //! Shape geometry and hit areas, in the prototype's pixels at 100% scale.
 
-use crate::settings::Bubble;
+use crate::pieces::{Piece, Placed, Spot, Step, grid, row};
 
-/// The prototype draws on a 1280-wide desktop. The window covers x = 290..990 of it.
-const ORIGIN: f64 = 290.0;
 pub const WIN_W: f64 = 700.0;
 pub const WIN_H: f64 = 132.0;
+const MIDDLE: f64 = WIN_W / 2.0;
+/// Space above the notch.
+const TOP: f64 = 8.0;
 /// Strip along the top edge of the screen that brings a hidden notch back.
 pub const EDGE: Rect = Rect { l: 250.0, t: 0.0, w: 200.0, h: 6.0, r: 0.0 };
-/// Where a file being dragged counts as over the notch. It is wider than any resting
-/// notch, so the notch can change shape under the pointer without letting go of it.
-pub const CATCH: Rect = Rect { l: 170.0, t: 0.0, w: 360.0, h: 84.0, r: 0.0 };
-/// Main shape, two extras, then the held file.
-pub const SHAPES: usize = 4;
+/// The least that counts as over the notch for a file being dragged.
+const CATCH: Rect = Rect { l: 170.0, t: 0.0, w: 360.0, h: 84.0, r: 0.0 };
+/// One per piece in the order of `Piece::ALL`, then those only used while arranging.
+/// The first one also shows messages such as a volume change.
+pub const SHAPES: usize = 11;
+pub const MAIN: usize = Piece::Music as usize;
+/// Where the piece being dragged will land.
+pub const HOLE: usize = 8;
+/// What can be changed about the picked piece, and the pieces to choose from.
+pub const BAR: usize = 9;
+pub const PANEL: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
@@ -28,102 +35,79 @@ impl Rect {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.l && y >= self.t && x < self.l + self.w && y < self.t + self.h
     }
+
+    pub fn middle(&self) -> (f64, f64) {
+        (self.l + self.w / 2.0, self.t + self.h / 2.0)
+    }
 }
 
-const fn g(l: f64, w: f64, h: f64, r: f64, t: f64) -> Rect {
-    Rect { l: l - ORIGIN, t, w, h, r }
+/// Corners are rounder on pieces that take both rows.
+pub fn corner(h: f64) -> f64 {
+    match h {
+        h if h > 60.0 => 24.0,
+        h if h > 40.0 => 20.0,
+        _ => 18.0,
+    }
+}
+
+/// A spot measured from the middle of the top edge, in the window.
+pub fn seat([x, y, w, h]: Spot, top: f64) -> Rect {
+    Rect { l: MIDDLE + x, t: top + y, w, h, r: corner(h) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Hide,
-    Clock,
-    Load,
-    Timer,
-    Play,
+    /// The closed notch.
+    Rest,
     Full,
     Volume,
     Mic,
     File,
-    /// Only a held file.
-    Held,
     /// The timer ran out.
     Done,
-}
-
-/// Small shapes that join the resting notch.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Extras {
-    pub timer: bool,
-    /// A file is being held.
-    pub file: bool,
+    /// The person is moving pieces around.
+    Arrange,
 }
 
 /// What is drawn inside a shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
-    Clock,
-    /// How many readings it shows.
-    Load(usize),
-    Timer,
-    Play,
-    Full,
+    /// A piece of the open notch.
+    Piece(Piece, Step),
+    /// A piece of the closed notch, and how many readings PC load has.
+    Pill(Piece, usize),
     Volume,
     Mic,
     File,
-    SideTimer,
     Output,
-    Bubble(Bubble),
-    /// The only bubble, as tall as the open notch.
-    Tall(Bubble),
-    /// A held file, beside the resting notch and beside the open one.
-    Held,
-    HeldOpen,
     Done,
+    Hole(u16, u16),
+    /// How wide it is.
+    Bar(u16),
+    Panel(u16),
 }
 
 impl Content {
     pub fn size(self) -> (f64, f64) {
         match self {
-            Content::Clock => (68.0, 36.0),
-            Content::Load(readings) => (load_width(readings), 36.0),
-            Content::Timer => (72.0, 36.0),
-            Content::Play => (216.0, 36.0),
-            Content::Full => (472.0, 112.0),
+            Content::Piece(p, step) => p.size(step),
+            Content::Pill(p, readings) => (p.pill(readings), 36.0),
             Content::Volume => (248.0, 36.0),
             Content::Mic | Content::Done => (132.0, 36.0),
             Content::File => (264.0, 72.0),
-            Content::SideTimer => (64.0, 36.0),
-            Content::Output | Content::Held => (36.0, 36.0),
-            Content::Bubble(_) => (132.0, 52.0),
-            Content::Tall(_) => (132.0, 112.0),
-            Content::HeldOpen => (52.0, 52.0),
+            Content::Output => (36.0, 36.0),
+            Content::Hole(w, h) => (w as f64, h as f64),
+            Content::Bar(w) => (w as f64, 44.0),
+            Content::Panel(h) => (WIN_W, h as f64),
         }
     }
 }
 
-/// The resting PC load pill.
-fn load_width(readings: usize) -> f64 {
-    10.0 + 62.0 * readings as f64
-}
-
-/// Unused shapes wait behind the main one.
-const TUCKED: Rect = g(628.0, 24.0, 24.0, 12.0, 14.0);
-
-/// A centred row of pills, 6 px apart. A width of zero leaves that shape out.
-fn row(widths: [f64; SHAPES]) -> [Rect; SHAPES] {
-    let used = widths.iter().filter(|w| **w > 0.0);
-    let total = used.clone().sum::<f64>() + 6.0 * (used.count() - 1) as f64;
-    let mut l = 640.0 - total / 2.0;
-    widths.map(|w| {
-        if w == 0.0 {
-            return TUCKED;
-        }
-        let r = g(l, w, 36.0, 18.0, 8.0);
-        l += w + 6.0;
-        r
-    })
-}
+/// Unused shapes wait here, out of sight.
+const TUCKED: Rect = Rect { l: MIDDLE - 12.0, t: 14.0, w: 24.0, h: 24.0, r: 12.0 };
+/// A hidden notch slides up to here.
+const ABOVE: Rect = Rect { l: MIDDLE - 34.0, t: -44.0, w: 68.0, h: 36.0, r: 18.0 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Button {
@@ -138,11 +122,12 @@ pub enum Hit {
     Button(Button),
     /// Position along the seek bar, 0..=1.
     Seek(f64),
-    /// Position along the volume bar, 0..=1.
+    /// Position along a volume bar, 0..=1.
     Volume(f64),
     Mic,
     Output,
-    Bubble(Bubble),
+    /// A piece that does something when clicked.
+    Piece(Piece),
     /// The held file.
     File,
     /// The message that the timer ran out.
@@ -152,12 +137,45 @@ pub enum Hit {
 const fn local(l: f64, t: f64, w: f64, h: f64) -> Rect {
     Rect { l, t, w, h, r: 0.0 }
 }
-/// Rectangles inside the open notch, measured from its top left corner.
-pub const BUTTONS: [(Button, Rect); 3] = [
-    (Button::Prev, local(332.0, 10.0, 44.0, 44.0)),
-    (Button::Toggle, local(376.0, 10.0, 44.0, 44.0)),
-    (Button::Next, local(420.0, 10.0, 44.0, 44.0)),
-];
+
+/// The music buttons of each size, measured from the top left corner of the piece.
+pub fn buttons(step: Step, whole: bool) -> Vec<(Button, Rect)> {
+    let at = |b, l, t| (b, local(l, t, 44.0, 44.0));
+    let three = |l: f64, t| {
+        vec![at(Button::Prev, l, t), at(Button::Toggle, l + 44.0, t), at(Button::Next, l + 88.0, t)]
+    };
+    match step {
+        Step::Small => vec![at(Button::Toggle, 178.0, 4.0), at(Button::Next, 220.0, 4.0)],
+        // In the middle of the room beside the cover, or of the whole piece under it.
+        Step::Medium => three(if whole { 70.0 } else { 126.0 }, 62.0),
+        Step::Large => three(342.0, 10.0),
+    }
+}
+
+/// Room for a whole picture: where it starts, and how tall it is.
+pub fn frame(what: Content) -> (f64, f64) {
+    match what {
+        Content::Piece(_, Step::Large) => (10.0, 92.0),
+        Content::Piece(_, Step::Medium) => (12.0, 44.0),
+        Content::Piece(_, Step::Small) => (8.0, 36.0),
+        _ => (8.0, 24.0),
+    }
+}
+
+/// Where the words beside the cover start. `aspect` is the shape of a picture that is
+/// shown whole, or `None` for one that blends in.
+pub fn beside(what: Content, aspect: Option<f64>) -> f64 {
+    let Some(aspect) = aspect else {
+        return match what {
+            Content::Piece(_, Step::Small) => 66.0,
+            Content::Piece(..) => 132.0,
+            _ => 46.0,
+        };
+    };
+    let (l, h) = frame(what);
+    l + h * aspect + if h > 40.0 { 14.0 } else { 10.0 }
+}
+
 /// Room for each time label, which grows with the length of the song.
 pub fn time_width(length: f64) -> f64 {
     match length {
@@ -167,99 +185,176 @@ pub fn time_width(length: f64) -> f64 {
     }
 }
 
-pub fn seek_bar(length: f64) -> Rect {
+/// In the large music piece.
+pub fn seek_bar(length: f64, aspect: Option<f64>) -> Rect {
+    let l = beside(Content::Piece(Piece::Music, Step::Large), aspect);
     let side = time_width(length) + 10.0;
-    local(132.0 + side, 76.0, 322.0 - 2.0 * side, 24.0)
+    local(l + side, 76.0, 464.0 - l - 2.0 * side, 24.0)
 }
+
+/// In the message about the volume.
 pub const VOLUME: Rect = local(42.0, 0.0, 154.0, 36.0);
+
+/// In the volume piece.
+pub fn volume_bar(step: Step) -> Rect {
+    local(44.0, 0.0, if step == Step::Small { 72.0 } else { 172.0 }, 52.0)
+}
 
 pub fn along(bar: Rect, x: f64) -> f64 {
     ((x - bar.l) / bar.w).clamp(0.0, 1.0)
 }
 
+/// Where everything is while the person moves pieces around.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bench {
+    /// The notch being arranged is the closed one.
+    pub closed: bool,
+    /// Which piece is being dragged, and where it is.
+    pub drag: Option<(Piece, Step, Rect)>,
+    pub bar: Rect,
+    pub panel: Rect,
+}
+
+/// Space above the notch while it is being arranged.
+pub const BENCH_TOP: f64 = 24.0;
+
 /// Everything that decides where things are.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Plan {
     pub view: View,
-    pub extras: Extras,
-    pub bubbles: [Bubble; 2],
+    pub open: Vec<Placed>,
+    /// The pieces the closed notch shows right now.
+    pub rest: Vec<Piece>,
     /// How many readings PC load shows, 1 to 3.
     pub readings: usize,
     /// Length of the song in seconds, or zero.
     pub length: f64,
+    /// Width over height of the cover, when all of it is shown.
+    pub aspect: Option<f64>,
+    pub bench: Option<Bench>,
 }
 
 impl Plan {
-    /// A view as it is with the default settings, and nothing beside it.
+    /// A view as it is with the default settings while a song plays.
     pub fn new(view: View) -> Self {
-        let bubbles = [Bubble::Clock, Bubble::Load];
-        Self { view, extras: Extras::default(), bubbles, readings: 3, length: 0.0 }
-    }
-
-    /// Main shape first, then the extras. The held file is always last.
-    pub fn shapes(&self) -> [Rect; SHAPES] {
-        let file = if self.extras.file { 36.0 } else { 0.0 };
-        match self.view {
-            View::Hide => {
-                let gone = Rect { t: -44.0, ..TUCKED };
-                [g(606.0, 68.0, 36.0, 18.0, -44.0), gone, gone, gone]
-            }
-            View::Clock => row([68.0, 0.0, 0.0, file]),
-            View::Load => row([load_width(self.readings), 0.0, 0.0, file]),
-            View::Timer => row([72.0, 0.0, 0.0, file]),
-            View::Play => row([216.0, if self.extras.timer { 64.0 } else { 0.0 }, 0.0, file]),
-            View::Held => row([36.0, 0.0, 0.0, 0.0]),
-            View::Volume => row([248.0, 36.0, 0.0, 0.0]),
-            View::Mic | View::Done => row([132.0, 0.0, 0.0, 0.0]),
-            View::File => [g(508.0, 264.0, 72.0, 24.0, 8.0), TUCKED, TUCKED, TUCKED],
-            View::Full => self.open(),
+        Self {
+            view,
+            open: crate::settings::Settings::default().open,
+            rest: vec![Piece::Music],
+            readings: 3,
+            length: 0.0,
+            aspect: None,
+            bench: None,
         }
     }
 
-    /// The open notch, its bubbles and the held file, centred as one group.
-    fn open(&self) -> [Rect; SHAPES] {
-        let [upper, lower] = self.bubbles.map(|b| b != Bubble::Off);
-        let side = if upper || lower { 140.0 } else { 0.0 };
-        let file = if self.extras.file { 60.0 } else { 0.0 };
-        let l = 640.0 - (472.0 + side + file) / 2.0;
-        let bubble = |on: bool, other: bool, t: f64| match (on, other) {
-            (false, _) => TUCKED,
-            (true, true) => g(l + 480.0, 132.0, 52.0, 20.0, t),
-            (true, false) => g(l + 480.0, 132.0, 112.0, 24.0, 8.0),
+    /// What is on screen: which shape, where it is and what is in it.
+    fn used(&self) -> Vec<(usize, Rect, Content)> {
+        let pill = |x: f64, c: Content| {
+            let (w, h) = c.size();
+            seat([x, 0.0, w, h], TOP)
         };
-        [
-            g(l, 472.0, 112.0, 24.0, 8.0),
-            bubble(upper, lower, 8.0),
-            bubble(lower, upper, 68.0),
-            if self.extras.file { g(l + 480.0 + side, 52.0, 52.0, 20.0, 8.0) } else { TUCKED },
-        ]
+        let alone = |c: Content| {
+            let (w, _) = c.size();
+            let r = pill(-w / 2.0, c);
+            vec![(MAIN, if c == Content::File { Rect { r: 24.0, ..r } } else { r }, c)]
+        };
+        match self.view {
+            View::Hide => vec![],
+            View::Rest => self.pills(TOP),
+            View::Full => self.pieces(TOP),
+            View::Volume => {
+                // 248 for the volume, 6 between them, 36 for the output.
+                let out = (Piece::Output as usize, pill(109.0, Content::Output), Content::Output);
+                vec![(MAIN, pill(-145.0, Content::Volume), Content::Volume), out]
+            }
+            View::Mic => alone(Content::Mic),
+            View::File => alone(Content::File),
+            View::Done => alone(Content::Done),
+            View::Arrange => self.benched(),
+        }
+    }
+
+    fn pills(&self, top: f64) -> Vec<(usize, Rect, Content)> {
+        let spots = row(&self.rest, self.readings).unwrap_or_default();
+        let each = self.rest.iter().zip(spots);
+        each.map(|(p, s)| (*p as usize, seat(s, top), Content::Pill(*p, self.readings))).collect()
+    }
+
+    fn pieces(&self, top: f64) -> Vec<(usize, Rect, Content)> {
+        let spots = grid(&self.open).unwrap_or_default();
+        let each = self.open.iter().zip(spots);
+        each.map(|(p, s)| (p.piece as usize, seat(s, top), Content::Piece(p.piece, p.step)))
+            .collect()
+    }
+
+    fn benched(&self) -> Vec<(usize, Rect, Content)> {
+        let Some(b) = &self.bench else { return vec![] };
+        let mut all = if b.closed { self.pills(BENCH_TOP) } else { self.pieces(BENCH_TOP) };
+        if let Some((piece, step, at)) = b.drag {
+            if let Some(i) = all.iter().position(|(i, ..)| *i == piece as usize) {
+                let r = all.remove(i).1;
+                all.push((HOLE, r, Content::Hole(r.w as u16, r.h as u16)));
+            }
+            let what = if b.closed {
+                Content::Pill(piece, self.readings)
+            } else {
+                Content::Piece(piece, step)
+            };
+            all.push((piece as usize, at, what));
+        }
+        all.push((BAR, b.bar, Content::Bar(b.bar.w as u16)));
+        all.push((PANEL, b.panel, Content::Panel(b.panel.h as u16)));
+        all
+    }
+
+    pub fn shapes(&self) -> [Rect; SHAPES] {
+        let mut out = [if self.view == View::Hide { ABOVE } else { TUCKED }; SHAPES];
+        for (i, r, _) in self.used() {
+            out[i] = r;
+        }
+        out
     }
 
     pub fn contents(&self) -> [Option<Content>; SHAPES] {
-        use Content as C;
-        let file = self.extras.file.then_some(C::Held);
-        match self.view {
-            // A hidden notch keeps the clock on it while it slides away.
-            View::Hide => [Some(C::Clock), None, None, None],
-            View::Clock => [Some(C::Clock), None, None, file],
-            View::Load => [Some(C::Load(self.readings)), None, None, file],
-            View::Timer => [Some(C::Timer), None, None, file],
-            View::Play => [Some(C::Play), self.extras.timer.then_some(C::SideTimer), None, file],
-            View::Held => [Some(C::Held), None, None, None],
-            View::Full => {
-                let [upper, lower] = match self.bubbles {
-                    [Bubble::Off, Bubble::Off] => [None, None],
-                    [one, Bubble::Off] => [Some(C::Tall(one)), None],
-                    [Bubble::Off, one] => [None, Some(C::Tall(one))],
-                    both => both.map(|b| Some(C::Bubble(b))),
-                };
-                [Some(C::Full), upper, lower, self.extras.file.then_some(C::HeldOpen)]
-            }
-            View::Volume => [Some(C::Volume), Some(C::Output), None, None],
-            View::Mic => [Some(C::Mic), None, None, None],
-            View::File => [Some(C::File), None, None, None],
-            View::Done => [Some(C::Done), None, None, None],
+        let mut out = [None; SHAPES];
+        for (i, _, c) in self.used() {
+            out[i] = Some(c);
         }
+        out
+    }
+
+    /// Where a file being dragged counts as over the notch. It covers every resting notch,
+    /// so the notch can change shape under the pointer without letting go of it.
+    pub fn catch(&self) -> Rect {
+        let half = row(&self.rest, self.readings)
+            .and_then(|s| s.first().map(|s| -s[0]))
+            .unwrap_or(0.0)
+            .max(CATCH.w / 2.0);
+        Rect { l: MIDDLE - half, w: half * 2.0, ..CATCH }
+    }
+
+    /// From the edge of the screen down to the notch, as wide as it is.
+    pub fn above(&self) -> Rect {
+        let used = self.used();
+        let l = used.iter().map(|(_, r, _)| r.l).fold(EDGE.l, f64::min);
+        let r = used.iter().map(|(_, r, _)| r.l + r.w).fold(EDGE.l + EDGE.w, f64::max);
+        Rect { l, t: 0.0, w: r - l, h: TOP + 12.0, r: 0.0 }
+    }
+
+    /// The bar someone is dragging along, in window coordinates.
+    pub fn bar(&self, hit: Hit) -> Option<Rect> {
+        self.used().into_iter().find_map(|(_, r, c)| {
+            let bar = match (hit, c) {
+                (Hit::Seek(_), Content::Piece(Piece::Music, Step::Large)) => {
+                    seek_bar(self.length, self.aspect)
+                }
+                (Hit::Volume(_), Content::Volume) => VOLUME,
+                (Hit::Volume(_), Content::Piece(Piece::Volume, step)) => volume_bar(step),
+                _ => return None,
+            };
+            Some(Rect { l: r.l + bar.l, t: r.t + bar.t, ..bar })
+        })
     }
 
     /// Which control is at a point in window coordinates.
@@ -267,28 +362,35 @@ impl Plan {
         if self.view == View::Hide {
             return EDGE.contains(x, y).then_some(Hit::Open);
         }
-        let mut at = self.shapes().into_iter().zip(self.contents());
-        let (r, content) = at.find(|(r, c)| c.is_some() && r.contains(x, y))?;
+        let (_, r, content) = self.used().into_iter().find(|(_, r, _)| r.contains(x, y))?;
         let (x, y) = (x - r.l, y - r.t);
-        match content? {
-            Content::Full => BUTTONS
-                .iter()
+        match content {
+            Content::Piece(Piece::Music, step) => buttons(step, self.aspect.is_some())
+                .into_iter()
                 .find(|(_, r)| r.contains(x, y))
-                .map(|(b, _)| Hit::Button(*b))
+                .map(|(b, _)| Hit::Button(b))
                 .or_else(|| {
-                    let bar = seek_bar(self.length);
-                    (self.length > 0.0 && bar.contains(x, y)).then(|| Hit::Seek(along(bar, x)))
+                    let bar = seek_bar(self.length, self.aspect);
+                    let on = step == Step::Large && self.length > 0.0 && bar.contains(x, y);
+                    on.then(|| Hit::Seek(along(bar, x)))
                 }),
             Content::Volume => VOLUME.contains(x, y).then(|| Hit::Volume(along(VOLUME, x))),
+            Content::Piece(Piece::Volume, step) => {
+                let bar = volume_bar(step);
+                bar.contains(x, y).then(|| Hit::Volume(along(bar, x)))
+            }
+            Content::Piece(p @ (Piece::Timer | Piece::Mic | Piece::Output), _) => {
+                Some(Hit::Piece(p))
+            }
+            Content::Piece(Piece::Files, _) | Content::File | Content::Pill(Piece::Files, _) => {
+                Some(Hit::File)
+            }
+            Content::Piece(..) => None,
             Content::Mic => Some(Hit::Mic),
             Content::Output => Some(Hit::Output),
-            Content::Bubble(b) | Content::Tall(b) => {
-                matches!(b, Bubble::Timer | Bubble::Mic).then_some(Hit::Bubble(b))
-            }
-            Content::SideTimer => None,
-            Content::File | Content::Held | Content::HeldOpen => Some(Hit::File),
             Content::Done => Some(Hit::Done),
-            Content::Clock | Content::Load(_) | Content::Timer | Content::Play => Some(Hit::Open),
+            Content::Pill(..) => Some(Hit::Open),
+            Content::Hole(..) | Content::Bar(_) | Content::Panel(_) => None,
         }
     }
 }
@@ -296,41 +398,36 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pieces::placed;
 
-    const ALL: [View; 11] = [
-        View::Hide,
-        View::Clock,
-        View::Load,
-        View::Timer,
-        View::Play,
-        View::Full,
-        View::Volume,
-        View::Mic,
-        View::File,
-        View::Held,
-        View::Done,
-    ];
-
-    fn plan(view: View) -> Plan {
-        Plan { bubbles: [Bubble::Clock, Bubble::Timer], length: 221.0, ..Plan::new(view) }
+    fn every() -> Vec<Plan> {
+        let mut all = Vec::new();
+        let rests = [
+            vec![Piece::Music],
+            vec![Piece::Music, Piece::Timer, Piece::Files],
+            vec![Piece::Clock],
+            vec![Piece::Load, Piece::Mic, Piece::Volume, Piece::Output],
+        ];
+        let opens = [
+            Plan::new(View::Full).open,
+            vec![placed(Piece::Music, Step::Medium), placed(Piece::Volume, Step::Medium)],
+            vec![placed(Piece::Clock, Step::Large)],
+        ];
+        for view in [View::Rest, View::Full, View::Volume, View::Mic, View::File, View::Done] {
+            for rest in &rests {
+                for open in &opens {
+                    for readings in 1..=3 {
+                        let (rest, open) = (rest.clone(), open.clone());
+                        all.push(Plan { rest, open, readings, length: 221.0, ..Plan::new(view) });
+                    }
+                }
+            }
+        }
+        all
     }
 
-    fn every() -> impl Iterator<Item = Plan> {
-        let some = [(false, false), (true, false), (false, true), (true, true)];
-        let bubbles = [
-            [Bubble::Clock, Bubble::Timer],
-            [Bubble::Clock, Bubble::Off],
-            [Bubble::Off, Bubble::Timer],
-            [Bubble::Off, Bubble::Off],
-        ];
-        ALL.into_iter().flat_map(move |v| {
-            some.into_iter().flat_map(move |(timer, file)| {
-                bubbles.into_iter().flat_map(move |bubbles| {
-                    let extras = Extras { timer, file };
-                    (1..=3).map(move |readings| Plan { extras, bubbles, readings, ..plan(v) })
-                })
-            })
-        })
+    fn full(open: Vec<Placed>) -> Plan {
+        Plan { open, length: 221.0, ..Plan::new(View::Full) }
     }
 
     #[test]
@@ -357,76 +454,103 @@ mod tests {
     }
 
     #[test]
-    fn shapes_match_the_prototype() {
-        let at = |v, timer| {
-            let extras = Extras { timer, file: false };
-            Plan { extras, ..plan(v) }.shapes().map(|r| r.l + ORIGIN)
-        };
-        assert_eq!(at(View::Play, true)[..2], [497.0, 719.0]);
-        assert_eq!(at(View::Play, false)[0], 532.0);
-        assert_eq!(at(View::Volume, false)[..2], [495.0, 749.0]);
-        assert_eq!(at(View::Mic, false)[0], 574.0);
-        assert_eq!(at(View::Load, false)[0], 542.0);
-        assert_eq!(at(View::Full, false)[..3], [334.0, 814.0, 814.0]);
-    }
-
-    #[test]
     fn a_dragged_file_stays_over_any_resting_notch() {
-        for p in every().filter(|p| p.view != View::Full && p.view != View::Hide) {
+        for p in every().into_iter().filter(|p| p.view != View::Full) {
+            let area = p.catch();
             for (r, c) in p.shapes().iter().zip(p.contents()) {
-                let inside = r.l >= CATCH.l && r.l + r.w <= CATCH.l + CATCH.w;
-                assert!(c.is_none() || inside && r.t + r.h <= CATCH.h, "{p:?}");
+                let inside = r.l >= area.l && r.l + r.w <= area.l + area.w;
+                assert!(c.is_none() || inside && r.t + r.h <= area.h, "{p:?}");
             }
         }
     }
 
     #[test]
     fn gaps_hit_nothing() {
-        // Between the open notch and its bubbles, and between the bubbles.
-        assert_eq!(plan(View::Full).hit(520.0, 60.0), None);
-        assert_eq!(plan(View::Full).hit(590.0, 64.0), None);
-        // Between the playing pill and the timer.
-        let p = Plan { extras: Extras { timer: true, file: false }, ..plan(View::Play) };
+        let p = Plan::new(View::Full);
+        // Between the music and the bubbles, and between the bubbles.
+        assert_eq!(p.hit(525.0, 60.0), None);
+        assert_eq!(p.hit(590.0, 64.0), None);
+        let p = Plan { rest: vec![Piece::Music, Piece::Timer], ..Plan::new(View::Rest) };
         assert_eq!(p.hit(426.0, 26.0), None);
+        assert_eq!(p.hit(350.0, 20.0), Some(Hit::Open));
+        assert_eq!(Plan::new(View::Hide).hit(350.0, 2.0), Some(Hit::Open));
+        assert_eq!(Plan::new(View::Hide).hit(350.0, 20.0), None);
     }
 
     #[test]
     fn controls_are_where_they_are_drawn() {
-        let p = plan(View::Full);
-        let o = p.shapes()[0];
+        let p = full(vec![placed(Piece::Music, Step::Large), placed(Piece::Timer, Step::Medium)]);
+        let o = p.shapes()[MAIN];
         let h = |x, y| p.hit(o.l + x, o.t + y);
-        assert_eq!(h(398.0, 32.0), Some(Hit::Button(Button::Toggle)));
-        assert_eq!(h(293.0, 88.0), Some(Hit::Seek(0.5)));
+        assert_eq!(h(408.0, 32.0), Some(Hit::Button(Button::Toggle)));
+        assert_eq!(h(298.0, 88.0), Some(Hit::Seek(0.5)));
         assert_eq!(h(50.0, 50.0), None);
-        // The clock does nothing, the timer below it does.
-        assert_eq!(p.hit(590.0, 30.0), None);
-        assert_eq!(p.hit(590.0, 90.0), Some(Hit::Bubble(Bubble::Timer)));
+        let t = p.shapes()[Piece::Timer as usize].middle();
+        assert_eq!(p.hit(t.0, t.1), Some(Hit::Piece(Piece::Timer)));
         // No seeking when the length is unknown.
-        assert_eq!(Plan { length: 0.0, ..p }.hit(o.l + 293.0, o.t + 88.0), None);
-        assert_eq!(plan(View::Play).hit(350.0, 20.0), Some(Hit::Open));
-        assert_eq!(plan(View::Hide).hit(350.0, 2.0), Some(Hit::Open));
-        assert_eq!(plan(View::Hide).hit(350.0, 20.0), None);
+        let p = Plan { length: 0.0, ..p };
+        assert_eq!(p.hit(o.l + 298.0, o.t + 88.0), None);
     }
 
     #[test]
-    fn a_bubble_on_its_own_takes_all_the_height() {
-        for bubbles in [[Bubble::Mic, Bubble::Off], [Bubble::Off, Bubble::Mic]] {
-            let p = Plan { bubbles, ..plan(View::Full) };
-            assert_eq!(p.hit(590.0, 20.0), Some(Hit::Bubble(Bubble::Mic)));
-            assert_eq!(p.hit(590.0, 100.0), Some(Hit::Bubble(Bubble::Mic)));
+    fn buttons_and_bars_stay_inside_their_piece() {
+        for step in [Step::Small, Step::Medium, Step::Large] {
+            let (w, h) = Piece::Music.size(step);
+            for whole in [false, true] {
+                for (_, r) in buttons(step, whole) {
+                    assert!(r.l >= 0.0 && r.l + r.w <= w && r.t + r.h <= h, "{step:?}");
+                }
+            }
         }
-        let none = Plan { bubbles: [Bubble::Off; 2], ..plan(View::Full) };
-        assert_eq!(none.hit(590.0, 60.0), None);
+        for aspect in [None, Some(0.6), Some(1.0), Some(16.0 / 9.0)] {
+            for length in [100.0, 700.0, 4000.0] {
+                let bar = seek_bar(length, aspect);
+                assert!(bar.w > 120.0 && bar.l + bar.w < 464.0, "{aspect:?} {bar:?}");
+            }
+            for step in [Step::Small, Step::Medium, Step::Large] {
+                let words = beside(Content::Piece(Piece::Music, step), aspect);
+                let end = if step == Step::Medium { 256.0 } else { buttons(step, true)[0].1.l };
+                assert!(end - words > 60.0, "{step:?} {aspect:?}");
+            }
+        }
+        for step in [Step::Small, Step::Medium] {
+            let bar = volume_bar(step);
+            assert!(bar.l + bar.w < Piece::Volume.size(step).0);
+        }
+    }
+
+    #[test]
+    fn dragging_follows_the_piece_it_started_on() {
+        let p = full(vec![placed(Piece::Clock, Step::Medium), placed(Piece::Volume, Step::Medium)]);
+        let r = p.shapes()[Piece::Volume as usize];
+        let bar = p.bar(Hit::Volume(0.0)).unwrap();
+        assert_eq!(bar.l, r.l + 44.0);
+        assert_eq!(p.bar(Hit::Seek(0.0)), None);
     }
 
     #[test]
     fn a_held_file_can_be_picked_up() {
-        let file = Extras { timer: false, file: true };
-        for v in [View::Play, View::Clock, View::Full] {
-            let p = Plan { extras: file, ..plan(v) };
-            let r = p.shapes()[3];
-            assert_eq!(p.hit(r.l + r.w / 2.0, r.t + r.h / 2.0), Some(Hit::File), "{v:?}");
+        let p = Plan { rest: vec![Piece::Music, Piece::Files], ..Plan::new(View::Rest) };
+        let (x, y) = p.shapes()[Piece::Files as usize].middle();
+        assert_eq!(p.hit(x, y), Some(Hit::File));
+        let p = full(vec![placed(Piece::Files, Step::Small)]);
+        assert_eq!(p.hit(350.0, 30.0), Some(Hit::File));
+    }
+
+    #[test]
+    fn a_dragged_piece_leaves_a_hole() {
+        let at = Rect { l: 10.0, t: 200.0, w: 132.0, h: 52.0, r: 20.0 };
+        let bench = Bench {
+            closed: false,
+            drag: Some((Piece::Clock, Step::Medium, at)),
+            bar: Rect { l: 100.0, t: 152.0, w: 500.0, h: 44.0, r: 10.0 },
+            panel: Rect { l: 0.0, t: 212.0, w: 700.0, h: 300.0, r: 12.0 },
+        };
+        let p = Plan { bench: Some(bench), ..Plan::new(View::Arrange) };
+        assert_eq!(p.shapes()[Piece::Clock as usize], at);
+        assert_eq!(p.contents()[HOLE], Some(Content::Hole(132, 52)));
+        for (s, c) in p.shapes().iter().zip(p.contents()) {
+            assert!(c.is_none_or(|c| c.size() == (s.w, s.h)));
         }
-        assert_eq!(plan(View::Held).hit(350.0, 20.0), Some(Hit::File));
     }
 }

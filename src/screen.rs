@@ -6,7 +6,7 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Parts of Windows, and Float itself, that can cover a monitor without being a game.
-const SHELL: [&str; 7] = [
+const SHELL: [&str; 8] = [
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
@@ -14,6 +14,7 @@ const SHELL: [&str; 7] = [
     "XamlExplorerHostIslandWindow",
     "Windows.UI.Core.CoreWindow",
     "FloatHost",
+    "FloatInput",
 ];
 
 #[derive(Clone, Copy, Debug)]
