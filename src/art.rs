@@ -1,21 +1,39 @@
-//! Album art: decoded to a small square, plus the accent colour picked from it.
+//! Album art: decoded to a small picture, plus the accent colour picked from it.
 
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IStream};
 use windows::core::Result;
 
 /// Enough for the 112 px cover at 200% display scale.
-pub const SIDE: u32 = 224;
+const HEIGHT: u32 = 224;
+/// The widest a picture is shown, over its height. Video pictures are this wide.
+pub const WIDEST: f64 = 16.0 / 9.0;
 
 #[derive(Debug, PartialEq)]
 pub struct Art {
-    /// `SIDE` x `SIDE`, premultiplied BGRA.
+    pub width: u32,
+    pub height: u32,
+    /// Premultiplied BGRA.
     pub pixels: Vec<u8>,
     /// For the dark themes, then for the light one.
     pub accent: Option<[u32; 2]>,
 }
 
-/// Decode an image, cropping the longer side so it fills a square.
+impl Art {
+    pub fn aspect(&self) -> f64 {
+        self.width as f64 / self.height as f64
+    }
+}
+
+/// How big to keep a picture. All of it, but no more pixels than can be seen.
+fn fit(w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = (w.max(1) as f64, h.max(1) as f64);
+    // The shorter side fills the square cover, unless that makes the other one too long.
+    let k = (HEIGHT as f64 / w.min(h)).min(HEIGHT as f64 * 2.0 / w.max(h));
+    ((w * k).round().max(1.0) as u32, (h * k).round().max(1.0) as u32)
+}
+
+/// Decode an image, whatever its shape.
 pub fn decode(from: &IStream) -> Result<Art> {
     unsafe {
         let wic: IWICImagingFactory =
@@ -25,17 +43,9 @@ pub fn decode(from: &IStream) -> Result<Art> {
             .GetFrame(0)?;
         let (mut w, mut h) = (0, 0);
         frame.GetSize(&mut w, &mut h)?;
-        let side = w.min(h);
-        let crop = wic.CreateBitmapClipper()?;
-        let middle = WICRect {
-            X: ((w - side) / 2) as i32,
-            Y: ((h - side) / 2) as i32,
-            Width: side as i32,
-            Height: side as i32,
-        };
-        crop.Initialize(&frame, &middle)?;
+        let (w, h) = fit(w, h);
         let small = wic.CreateBitmapScaler()?;
-        small.Initialize(&crop, SIDE, SIDE, WICBitmapInterpolationModeFant)?;
+        small.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
         let bgra = wic.CreateFormatConverter()?;
         bgra.Initialize(
             &small,
@@ -45,10 +55,10 @@ pub fn decode(from: &IStream) -> Result<Art> {
             0.0,
             WICBitmapPaletteTypeCustom,
         )?;
-        let mut pixels = vec![0; (SIDE * SIDE * 4) as usize];
-        bgra.CopyPixels(std::ptr::null(), SIDE * 4, &mut pixels)?;
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        bgra.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
         let accent = accent(&pixels);
-        Ok(Art { pixels, accent })
+        Ok(Art { width: w, height: h, pixels, accent })
     }
 }
 
@@ -104,6 +114,14 @@ mod tests {
 
     fn flat(rgb: u32, n: usize) -> Vec<u8> {
         [rgb as u8, (rgb >> 8) as u8, (rgb >> 16) as u8, 255].repeat(n)
+    }
+
+    #[test]
+    fn pictures_keep_their_shape() {
+        assert_eq!(fit(640, 640), (224, 224));
+        assert_eq!(fit(1280, 720), (398, 224));
+        assert_eq!(fit(300, 600), (224, 448));
+        assert_eq!(fit(4000, 100), (448, 11));
     }
 
     #[test]

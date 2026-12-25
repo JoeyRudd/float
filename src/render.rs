@@ -1,4 +1,4 @@
-//! The DirectComposition side: four rounded shapes whose edges, contents and
+//! The DirectComposition side: rounded shapes whose edges, contents and
 //! fades are all animated by the Windows compositor.
 
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
@@ -13,10 +13,11 @@ use windows::core::{Interface, Result};
 use windows_numerics::Matrix3x2;
 
 use crate::draw::{Canvas, Fonts, Pointer, color};
-use crate::layout::{Content, Rect, SHAPES, WIN_H, WIN_W};
+use crate::layout::{Content, Rect, SHAPES};
 use crate::model::Model;
 use crate::motion::{EASE, MOVE, Segment, Track, bar_cycle};
-use crate::settings::{Bubble, Motion, Theme};
+use crate::pieces::{Piece, Step};
+use crate::settings::{Motion, Theme};
 
 const FADE_IN: f64 = 0.16;
 const QUIET: f64 = 0.55;
@@ -35,6 +36,10 @@ struct Layer {
 
 struct Shape {
     target: Rect,
+    /// The outline and what is inside it.
+    parts: [IDCompositionVisual2; 2],
+    /// Shapes with nothing in them can't be seen.
+    seen: Track,
     edge: IDCompositionRectangleClip,
     body: IDCompositionRectangleClip,
     holder: IDCompositionVisual2,
@@ -48,7 +53,9 @@ struct Shape {
 pub struct Renderer {
     device: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
-    _root: IDCompositionVisual2,
+    root: IDCompositionVisual2,
+    /// The shape in front of all others.
+    front: usize,
     shapes: Vec<Shape>,
     scale: f64,
     edge: IDCompositionSurface,
@@ -59,6 +66,20 @@ pub struct Renderer {
     animate: bool,
 }
 
+/// The window to draw in, in screen pixels.
+#[derive(Clone, Copy)]
+pub struct Stage {
+    pub width: f64,
+    pub height: f64,
+    /// Where the notch's own coordinates start.
+    pub left: f64,
+    /// Darken everything behind.
+    pub dark: bool,
+}
+
+/// How dark the desktop gets while arranging.
+const DARK: f32 = 0.6;
+
 /// What to show, and the pointer state that affects how it is drawn.
 pub struct Scene<'a> {
     pub rects: [Rect; SHAPES],
@@ -67,6 +88,10 @@ pub struct Scene<'a> {
     pub pointer: Pointer,
     /// Only a second has passed, so only redraw what counts time.
     pub tick: bool,
+    /// Sliding out of sight, so don't fade the shapes out first.
+    pub hiding: bool,
+    /// The shape being dragged, which keeps up with the pointer.
+    pub held: Option<usize>,
 }
 
 impl Renderer {
@@ -78,6 +103,7 @@ impl Renderer {
         driver: D3D_DRIVER_TYPE,
         rest: [Rect; SHAPES],
         theme: Theme,
+        stage: Stage,
     ) -> Result<Self> {
         unsafe {
             let mut d3d = None;
@@ -98,21 +124,40 @@ impl Renderer {
             let d2d = D2D1CreateDevice(&dxgi, None)?;
             let device: IDCompositionDesktopDevice = DCompositionCreateDevice2(&d2d)?;
             let target = device.CreateTargetForHwnd(hwnd, true)?;
-            let root = device.CreateVisual()?;
-            target.SetRoot(&root)?;
+            let (all, root) = (device.CreateVisual()?, device.CreateVisual()?);
+            target.SetRoot(&all)?;
+            if stage.dark {
+                let dark = device.CreateVisual()?;
+                dark.SetContent(&fill(&device, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: DARK })?)?;
+                dark.SetTransform2(&Matrix3x2 {
+                    m11: (stage.width / 8.0) as f32,
+                    m12: 0.0,
+                    m21: 0.0,
+                    m22: (stage.height / 8.0) as f32,
+                    m31: 0.0,
+                    m32: 0.0,
+                })?;
+                dark.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                )?;
+                all.AddVisual(&dark, false, None)?;
+            }
+            root.SetOffsetX2(stage.left as f32)?;
+            all.AddVisual(&root, false, None)?;
             let (edge, body) = (surface(&device, 8, 8)?, surface(&device, 8, 8)?);
             paint_theme(&edge, &body, theme)?;
             // The main shape is in front, so add the others first.
             let mut made = Vec::new();
             for r in rest.iter().rev() {
-                made.push(Shape::new(&device, &root, *r, scale, &edge, &body)?);
+                made.push(Shape::new(&device, &root, *r, scale, &edge, &body, stage)?);
             }
             made.reverse();
             device.Commit()?;
             Ok(Self {
                 device,
                 _target: target,
-                _root: root,
+                root,
+                front: 0,
                 shapes: made,
                 scale,
                 edge,
@@ -134,14 +179,25 @@ impl Renderer {
             self.theme = settings.theme;
             paint_theme(&self.edge, &self.body, self.theme)?;
         }
+        if let Some(i) = scene.held {
+            self.bring_forward(i)?;
+        }
         let (d, scale) = (&self.device, self.scale);
         for (i, s) in self.shapes.iter_mut().enumerate() {
             if s.target != scene.rects[i] {
                 s.target = scene.rects[i];
                 for (side, to) in s.sides.iter_mut().zip(edges(s.target, scale)) {
+                    let glide = if scene.held == Some(i) { 0.0 } else { glide };
                     side.retarget(to, now, 0.0, glide, MOVE);
                 }
                 s.place(d, scale)?;
+            }
+            let seen = if scene.contents[i].is_some() { 1.0 } else { 0.0 };
+            if s.seen.to != seen && !scene.hiding {
+                s.seen.retarget(seen, now, 0.0, fade_out, EASE);
+                for part in &s.parts {
+                    fade(d, part, &s.seen)?;
+                }
             }
             let dim = if scene.model.quiet { QUIET } else { 1.0 };
             if s.dim.to != dim {
@@ -159,13 +215,36 @@ impl Renderer {
                 l.paint(d, scene, fonts, scale, now)?;
             }
             if let Some(l) = &mut s.layer
-                && l.content == Content::Play
+                && matches!(l.content, Content::Pill(Piece::Music, _))
             {
                 // Also while dimmed. Bars that stand still look like a frozen app.
                 let moving = motion != Motion::Off && scene.model.playing();
                 l.set_bars(d, scene.model.accent(), scale, moving)?;
             }
         }
+        unsafe { self.device.Commit() }
+    }
+
+    fn bring_forward(&mut self, i: usize) -> Result<()> {
+        if self.front == i {
+            return Ok(());
+        }
+        self.front = i;
+        for part in &self.shapes[i].parts {
+            unsafe {
+                self.root.RemoveVisual(part)?;
+                self.root.AddVisual(part, false, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Move one shape right away and leave everything else as it is.
+    pub fn slide(&mut self, i: usize, to: Rect) -> Result<()> {
+        let s = &mut self.shapes[i];
+        s.target = to;
+        s.sides = edges(to, self.scale).map(Track::fixed);
+        s.place(&self.device, self.scale)?;
         unsafe { self.device.Commit() }
     }
 
@@ -181,14 +260,8 @@ impl Renderer {
 }
 
 fn counts(c: Content) -> bool {
-    matches!(
-        c,
-        Content::Full
-            | Content::Timer
-            | Content::SideTimer
-            | Content::Bubble(Bubble::Timer)
-            | Content::Tall(Bubble::Timer)
-    )
+    use Content::{Piece as Open, Pill};
+    matches!(c, Open(Piece::Music, Step::Large) | Open(Piece::Timer, _) | Pill(Piece::Timer, _))
 }
 
 fn edges(r: Rect, k: f64) -> [f64; 5] {
@@ -260,6 +333,7 @@ impl Shape {
         scale: f64,
         edge_fill: &IDCompositionSurface,
         body_fill: &IDCompositionSurface,
+        stage: Stage,
     ) -> Result<Self> {
         unsafe {
             let part = |colour: &IDCompositionSurface| -> Result<_> {
@@ -271,25 +345,33 @@ impl Shape {
                 inside.SetBitmapInterpolationMode(
                     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
                 )?;
-                let (w, h) = ((WIN_W * scale) as f32 / 8.0, (WIN_H * scale) as f32 / 8.0);
+                // Enough to cover the window with room to spare on every side.
+                let (w, h) = (stage.width as f32 / 8.0, stage.height as f32 / 8.0);
                 inside.SetTransform2(&Matrix3x2 {
-                    m11: w * 1.2,
+                    m11: w * 3.0,
                     m12: 0.0,
                     m21: 0.0,
-                    m22: h * 2.0,
-                    m31: -w * 0.8,
-                    m32: -h * 4.0,
+                    m22: h * 3.0,
+                    m31: -w * 8.0,
+                    m32: -h * 8.0,
                 })?;
                 v.AddVisual(&inside, false, None)?;
                 root.AddVisual(&v, false, None)?;
                 Ok((v, clip))
             };
-            let (_, edge) = part(edge_fill)?;
+            let (edge_visual, edge) = part(edge_fill)?;
             let (body_visual, body) = part(body_fill)?;
             let holder = d.CreateVisual()?;
             body_visual.AddVisual(&holder, false, None)?;
+            let parts = [edge_visual, body_visual];
+            let seen = Track::fixed(0.0);
+            for part in &parts {
+                fade(d, part, &seen)?;
+            }
             let s = Self {
                 target: r,
+                parts,
+                seen,
                 edge,
                 body,
                 holder,

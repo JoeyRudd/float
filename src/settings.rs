@@ -5,6 +5,11 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::pieces::{
+    Piece, Placed, Resting, Step, When, placed, read_closed, read_open, resting, row, squeeze,
+    write_closed, write_open,
+};
+
 /// A fixed set of choices, each with the word used in the file and the label on screen.
 macro_rules! choices {
     ($(#[$about:meta])* $name:ident { $($(#[$on:meta])* $v:ident $key:literal $label:literal,)+ }) => {
@@ -40,19 +45,13 @@ choices! { Accent {
 choices! { Size { Small "small" "Small", #[default] Medium "medium" "Medium", Large "large" "Large", } }
 choices! { Motion { #[default] Smooth "smooth" "Smooth", Fast "fast" "Fast", Off "off" "Off", } }
 choices! {
-    /// What one of the two bubbles beside the open notch shows.
-    Bubble {
-        #[default] Clock "clock" "Clock",
-        Load "load" "PC load",
-        Timer "timer" "Timer",
-        Mic "mic" "Mic",
-        /// No bubble. The other one takes the room.
-        Off "off" "Off",
+    /// How the picture that comes with a song is shown.
+    Cover {
+        /// Cropped to a square that runs into the edge of the notch.
+        #[default] Blend "blend" "Blend in",
+        /// All of it, whatever its shape.
+        Whole "whole" "Show all",
     }
-}
-choices! {
-    /// What shows while nothing is playing.
-    Idle { #[default] Hide "hide" "Hide", Clock "clock" "Clock", Load "load" "PC load", }
 }
 choices! {
     /// Which monitor the notch is on.
@@ -193,6 +192,26 @@ impl Shortcut {
     }
 }
 
+/// The open notch as it was when it had two bubbles beside the music.
+fn open_with(upper: Option<Piece>, lower: Option<Piece>) -> Vec<Placed> {
+    let mut list = vec![placed(Piece::Music, Step::Large)];
+    let bubbles: Vec<Piece> =
+        upper.into_iter().chain(lower.filter(|l| upper != Some(*l))).collect();
+    for b in &bubbles {
+        // One on its own took all the height.
+        let alone = bubbles.len() == 1;
+        let step = if alone { *b.steps().last().unwrap() } else { Step::Medium };
+        list.push(placed(*b, step));
+    }
+    list
+}
+
+/// The closed notch, and what shows on it while nothing else does.
+fn closed_with(idle: Option<Piece>) -> Vec<Resting> {
+    let usual = [Piece::Music, Piece::Timer, Piece::Files].map(|p| resting(p, When::Active));
+    usual.into_iter().chain(idle.map(|p| resting(p, When::Idle))).collect()
+}
+
 /// The longest timer, in minutes.
 pub const LONGEST: u32 = 180;
 
@@ -202,13 +221,17 @@ pub struct Settings {
     pub accent: Accent,
     pub size: Size,
     pub motion: Motion,
-    /// Upper, then lower. Never the same, unless both are off.
-    pub bubbles: [Bubble; 2],
+    /// The open notch, in the order its pieces are packed. Never empty.
+    pub open: Vec<Placed>,
+    /// The closed notch, from left to right.
+    pub closed: Vec<Resting>,
+    pub cover: Cover,
+    /// Keep the closed notch out of sight until the pointer touches the edge above it.
+    pub hide: bool,
     /// Which of `READINGS` PC load shows. At least one.
     pub load: [bool; 3],
     /// Which of `POPUPS` show when something outside Float changes them.
     pub popups: [bool; 2],
-    pub idle: Idle,
     pub open_on: OpenOn,
     pub show_on: ShowOn,
     pub dim: bool,
@@ -226,10 +249,12 @@ impl Default for Settings {
             accent: Accent::default(),
             size: Size::default(),
             motion: Motion::default(),
-            bubbles: [Bubble::Clock, Bubble::Load],
+            open: open_with(Some(Piece::Clock), Some(Piece::Load)),
+            closed: closed_with(None),
+            cover: Cover::default(),
+            hide: false,
             load: [true; 3],
             popups: [true; 2],
-            idle: Idle::default(),
             open_on: OpenOn::default(),
             show_on: ShowOn::default(),
             dim: true,
@@ -242,37 +267,52 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Put `what` in a bubble. If the other one has it already, they trade places.
-    pub fn set_bubble(&mut self, slot: usize, what: Bubble) {
-        if what != Bubble::Off && self.bubbles[1 - slot] == what {
-            self.bubbles[1 - slot] = self.bubbles[slot];
+    /// Show a reading or leave it out. The last one stays, so PC load is never empty.
+    /// Returns false when nothing changed, also when the closed notch has no room for it.
+    pub fn toggle_reading(&mut self, i: usize) -> bool {
+        self.load[i] = !self.load[i];
+        let ok = self.load.contains(&true) && self.closed_fits();
+        if !ok {
+            self.load[i] = !self.load[i];
         }
-        self.bubbles[slot] = what;
+        ok
     }
 
-    /// Show a reading or leave it out. The last one stays, so PC load is never empty.
-    pub fn toggle_reading(&mut self, i: usize) {
-        self.load[i] = !self.load[i];
-        if !self.load.contains(&true) {
-            self.load[i] = true;
+    pub fn readings(&self) -> usize {
+        self.load.iter().filter(|on| **on).count()
+    }
+
+    pub fn closed_fits(&self) -> bool {
+        let pieces: Vec<Piece> = self.closed.iter().map(|p| p.piece).collect();
+        row(&pieces, self.readings()).is_some()
+    }
+
+    /// The open notch, with room made for held files so they can always be reached.
+    pub fn open_holding(&self, files: bool) -> Vec<Placed> {
+        let mut list = self.open.clone();
+        if files && !list.iter().any(|p| p.piece == Piece::Files) {
+            list.push(placed(Piece::Files, Step::Small));
+            return squeeze(list, Piece::Files).unwrap_or_else(|| self.open.clone());
         }
+        list
     }
 
     pub fn to_text(&self) -> String {
         let yes = |b: bool| if b { "yes" } else { "no" };
         format!(
-            "theme = {}\naccent = {}\nsize = {}\nanimation = {}\nupper bubble = {}\n\
-             lower bubble = {}\npc load = {}\npop up = {}\nnothing playing = {}\nopen on = {}\nshow on = {}\ndim = {}\n\
+            "theme = {}\naccent = {}\nsize = {}\nanimation = {}\nopen notch = {}\n\
+             closed notch = {}\ncover = {}\nhide = {}\npc load = {}\npop up = {}\nopen on = {}\nshow on = {}\ndim = {}\n\
              shift = {}\ngames = {}\nshortcut = {}\ntimer minutes = {}\n",
             self.theme.key(),
             self.accent.key(),
             self.size.key(),
             self.motion.key(),
-            self.bubbles[0].key(),
-            self.bubbles[1].key(),
+            write_open(&self.open),
+            write_closed(&self.closed),
+            self.cover.key(),
+            yes(self.hide),
             picked(READINGS, self.load),
             picked(POPUPS, self.popups),
-            self.idle.key(),
             self.open_on.key(),
             self.show_on.key(),
             yes(self.dim),
@@ -295,6 +335,9 @@ impl Settings {
             _ => None,
         };
         let mut s = Self::default();
+        // From before pieces could be arranged: two bubbles, and one thing to show when idle.
+        let (mut old, mut bubbles) = (false, [Some(Piece::Clock), Some(Piece::Load)]);
+        let (mut open, mut closed) = (None, None);
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) {
             let v = v.trim();
             match k.trim() {
@@ -302,21 +345,21 @@ impl Settings {
                 "accent" => put(&mut s.accent, Accent::read(v)),
                 "size" => put(&mut s.size, Size::read(v)),
                 "animation" => put(&mut s.motion, Motion::read(v)),
-                "upper bubble" => {
-                    if let Some(b) = Bubble::read(v) {
-                        s.set_bubble(0, b);
-                    }
-                }
-                "lower bubble" => {
-                    if let Some(b) = Bubble::read(v) {
-                        s.set_bubble(1, b);
+                "open notch" => open = read_open(v),
+                "closed notch" => closed = read_closed(v),
+                "cover" => put(&mut s.cover, Cover::read(v)),
+                "hide" => put(&mut s.hide, yes(v)),
+                "upper bubble" | "lower bubble" => {
+                    let slot = (k.trim() == "lower bubble") as usize;
+                    if v == "off" || Piece::read(v).is_some() {
+                        (old, bubbles[slot]) = (true, Piece::read(v));
                     }
                 }
                 "pc load" => {
                     put(&mut s.load, read_picked(READINGS, v).filter(|on| on.contains(&true)))
                 }
                 "pop up" => put(&mut s.popups, read_picked(POPUPS, v)),
-                "nothing playing" => put(&mut s.idle, Idle::read(v)),
+                "nothing playing" => s.closed = closed_with(Piece::read(v)),
                 "open on" => put(&mut s.open_on, OpenOn::read(v)),
                 "show on" => put(&mut s.show_on, ShowOn::read(v)),
                 "dim" => put(&mut s.dim, yes(v)),
@@ -328,6 +371,14 @@ impl Settings {
                 }
                 _ => {}
             }
+        }
+        if old {
+            s.open = open_with(bubbles[0], bubbles[1]);
+        }
+        put(&mut s.open, open);
+        put(&mut s.closed, closed);
+        if !s.closed_fits() {
+            s.closed = closed_with(None);
         }
         s
     }
@@ -371,10 +422,12 @@ mod tests {
             accent: Accent::Moss,
             size: Size::Large,
             motion: Motion::Off,
-            bubbles: [Bubble::Mic, Bubble::Timer],
+            open: vec![placed(Piece::Mic, Step::Small), placed(Piece::Timer, Step::Large)],
+            closed: vec![resting(Piece::Load, When::Idle), resting(Piece::Music, When::Always)],
+            cover: Cover::Whole,
+            hide: true,
             load: [true, false, true],
             popups: [false, true],
-            idle: Idle::Load,
             open_on: OpenOn::Click,
             show_on: ShowOn::InUse,
             dim: false,
@@ -388,7 +441,8 @@ mod tests {
     #[test]
     fn everything_survives_being_saved() {
         let bare = Settings {
-            bubbles: [Bubble::Off; 2],
+            open: vec![placed(Piece::Clock, Step::Small)],
+            closed: vec![],
             load: [false, false, true],
             popups: [false; 2],
             ..Settings::default()
@@ -413,26 +467,32 @@ mod tests {
         let text = "theme = pink\nsize\n= =\ntimer minutes = 0\nshortcut = Alt + F4\ndim = maybe\n\
                     pc load = none\npop up = fps";
         assert_eq!(Settings::from_text(text), Settings::default());
-        // Both bubbles the same.
-        let s = Settings::from_text("upper bubble = mic\nlower bubble = mic");
-        assert_ne!(s.bubbles[0], s.bubbles[1]);
-        // Saved by a version that still had an FPS bubble.
-        let s = Settings::from_text("upper bubble = fps\nlower bubble = clock\nfps counter = yes");
-        assert_eq!(s.bubbles, [Bubble::Load, Bubble::Clock]);
+        let s =
+            Settings::from_text("open notch = music large, music small\nclosed notch = fps idle");
+        assert_eq!(s, Settings::default());
     }
 
     #[test]
-    fn bubbles_trade_places() {
-        let mut s = Settings::default();
-        s.set_bubble(1, Bubble::Clock);
-        assert_eq!(s.bubbles, [Bubble::Load, Bubble::Clock]);
-        s.set_bubble(1, Bubble::Mic);
-        assert_eq!(s.bubbles, [Bubble::Load, Bubble::Mic]);
-        // Turning one off leaves the other alone, also when that one is off.
-        s.set_bubble(0, Bubble::Off);
-        assert_eq!(s.bubbles, [Bubble::Off, Bubble::Mic]);
-        s.set_bubble(1, Bubble::Off);
-        assert_eq!(s.bubbles, [Bubble::Off; 2]);
+    fn settings_from_before_arranging_still_work() {
+        let same = "upper bubble = clock\nlower bubble = load\nnothing playing = hide";
+        assert_eq!(Settings::from_text(same), Settings::default());
+        let s =
+            Settings::from_text("upper bubble = off\nlower bubble = mic\nnothing playing = clock");
+        assert_eq!(s.open, [placed(Piece::Music, Step::Large), placed(Piece::Mic, Step::Medium)]);
+        assert_eq!(s.closed.last(), Some(&resting(Piece::Clock, When::Idle)));
+        let s = Settings::from_text("upper bubble = timer\nlower bubble = off");
+        assert_eq!(s.open[1], placed(Piece::Timer, Step::Large));
+        // Saved by a version that still had an FPS bubble.
+        let s = Settings::from_text("upper bubble = fps\nlower bubble = timer");
+        assert_eq!(s.open[1].piece, Piece::Clock);
+    }
+
+    #[test]
+    fn held_files_always_get_a_place() {
+        let s = Settings::default();
+        assert_eq!(s.open_holding(false), s.open);
+        assert_eq!(s.open_holding(true).last(), Some(&placed(Piece::Files, Step::Small)));
+        assert_eq!(s.open_holding(true)[..3], s.open[..]);
     }
 
     #[test]

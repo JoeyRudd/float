@@ -27,16 +27,18 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
+use crate::arrange::{self, Arrange, Moved};
 use crate::art::Art;
 use crate::audio::{Audio, Change};
 use crate::draw::{Fonts, Pointer};
-use crate::layout::{self, Button, CATCH, EDGE, Hit, Plan, Rect, View, WIN_H, WIN_W};
+use crate::layout::{self, Button, EDGE, Hit, Plan, Rect, View, WIN_H, WIN_W};
 use crate::load::Reader;
 use crate::media::{Ask, Media};
 use crate::model::{Event, Model, Song, name_of};
-use crate::render::{Renderer, Scene};
+use crate::pieces::Piece;
+use crate::render::{Renderer, Scene, Stage};
 use crate::screen::{Game, Screen};
-use crate::settings::{Bubble, Key, OpenOn, Settings, Shortcut, ShowOn};
+use crate::settings::{Key, OpenOn, Settings, Shortcut, ShowOn};
 use crate::{drop, prefs};
 
 pub const HOST_CLASS: PCWSTR = w!("FloatHost");
@@ -69,6 +71,7 @@ pub const CMD_PAUSE: usize = 103;
 pub const CMD_MIC: usize = 104;
 pub const CMD_LET_GO: usize = 105;
 pub const CMD_SETTINGS: usize = 106;
+pub const CMD_ARRANGE: usize = 107;
 pub const CMD_QUIT: usize = 199;
 /// Plus a number of minutes: start a timer that long.
 const CMD_MINUTES: usize = 1000;
@@ -129,6 +132,8 @@ struct App {
     born: Instant,
     screen: Screen,
     scale: f64,
+    /// Where the notch's coordinates start in the window, in screen pixels.
+    left: f64,
     animate: bool,
     /// Pointer is over the notch.
     inside: bool,
@@ -148,6 +153,8 @@ struct App {
     shift: usize,
     hotkey_ok: bool,
     taskbar_created: u32,
+    /// The window to go back to after arranging.
+    back: HWND,
 }
 
 thread_local! {
@@ -237,6 +244,7 @@ pub fn run(in_tray: bool) -> Result<()> {
             born: Instant::now(),
             screen: Screen::main(),
             scale: 1.0,
+            left: 0.0,
             animate: true,
             inside: false,
             over: None,
@@ -251,6 +259,7 @@ pub fn run(in_tray: bool) -> Result<()> {
             shift: 0,
             hotkey_ok: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+            back: HWND::default(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with(|a| {
@@ -372,6 +381,14 @@ impl App {
         // A narrow monitor at a high scale may not have room for the full size.
         let most = (m.right - m.left) as f64 / WIN_W;
         self.scale = (self.screen.scale * self.model.settings.size.zoom()).min(most.max(0.5));
+        self.left = 0.0;
+        let dark = self.model.arrange.is_some();
+        if dark {
+            // Bigger, as long as all of it fits.
+            let tall = (m.bottom - m.top) as f64 / arrange::HEIGHT;
+            self.scale = (self.scale * arrange::ZOOM).min(most * 0.96).min(tall).max(0.5);
+            self.left = (((m.right - m.left) as f64 - WIN_W * self.scale) / 2.0).round();
+        }
         let mut on = BOOL(1);
         let _ = unsafe {
             SystemParametersInfoW(
@@ -394,15 +411,27 @@ impl App {
         let rest =
             if self.shown { self.model.plan().shapes() } else { Plan::new(View::Hide).shapes() };
         let theme = self.model.settings.theme;
-        self.render = Some(Renderer::new(self.host, self.scale, self.animate, first, rest, theme)?);
+        let (width, height) = self.window();
+        let stage = Stage { width: width as f64, height: height as f64, left: self.left, dark };
+        self.render =
+            Some(Renderer::new(self.host, self.scale, self.animate, first, rest, theme, stage)?);
         self.place();
         self.draw(false)
     }
 
+    /// Width and height in screen pixels. Arranging takes the whole monitor.
+    fn window(&self) -> (i32, i32) {
+        let m = self.screen.area;
+        if self.model.arrange.is_some() {
+            return (m.right - m.left, m.bottom - m.top);
+        }
+        ((WIN_W * self.scale).round() as i32, (WIN_H * self.scale).round() as i32)
+    }
+
     fn place(&self) {
         let m = self.screen.area;
-        let (w, h) = ((WIN_W * self.scale).round() as i32, (WIN_H * self.scale).round() as i32);
-        let (dx, dy) = SHIFTS[self.shift];
+        let (w, h) = self.window();
+        let (dx, dy) = if self.model.arrange.is_some() { (0, 0) } else { SHIFTS[self.shift] };
         let x = m.left + (m.right - m.left - w) / 2 + dx;
         for hwnd in [self.host, self.input] {
             unsafe {
@@ -421,6 +450,8 @@ impl App {
             model: &self.model,
             pointer: Pointer { over: self.over, down: self.press.is_some() },
             tick,
+            hiding: plan.view == View::Hide,
+            held: self.model.arrange.as_ref().and_then(Arrange::held).map(|p| p as usize),
         };
         render.show(&scene, &self.fonts, self.born.elapsed().as_secs_f64())
     }
@@ -461,7 +492,8 @@ impl App {
             self.ticking = ticks;
             if ticks { self.after(Timer::Tick, 1000) } else { self.cancel(Timer::Tick) }
         }
-        self.set_esc(self.model.open && !self.recording);
+        let ours = self.model.open || self.model.arrange.is_some();
+        self.set_esc(ours && !self.recording);
     }
 
     /// Read the clock and PC load, but only while they are on screen.
@@ -507,18 +539,29 @@ impl App {
         let k = self.scale;
         let px = |v: f64| (v * k).round() as i32;
         unsafe {
+            if view == View::Arrange {
+                // The darkened desktop around it too.
+                SetWindowRgn(self.input, None, false);
+                let _ = ShowWindow(self.input, SW_SHOWNOACTIVATE);
+                return;
+            }
             let all = CreateRectRgn(0, 0, 0, 0);
             let whole = |r: Rect| {
                 let _ = SetRectRgn(all, px(r.l), px(r.t), px(r.l + r.w), px(r.t + r.h));
             };
             if self.model.incoming.is_some() {
-                whole(CATCH);
+                whole(self.model.plan().catch());
             } else if view == View::Hide {
                 if !self.model.game {
                     whole(EDGE);
                 }
             } else {
                 let plan = self.model.plan();
+                if matches!(view, View::Rest | View::Full) && self.model.tucked() {
+                    // The pointer that called it is still at the edge of the screen. Without
+                    // this it would be outside, and the notch would go away again.
+                    whole(plan.above());
+                }
                 for (r, c) in plan.shapes().iter().zip(plan.contents()) {
                     if c.is_none() {
                         continue;
@@ -563,6 +606,15 @@ impl App {
         if !self.model.may_flash() {
             return;
         }
+        let piece = match event {
+            Event::Volume => Some(Piece::Volume),
+            Event::Mic => Some(Piece::Mic),
+            _ => None,
+        };
+        // The open notch already shows it.
+        if self.model.view() == View::Full && piece.is_some_and(|p| self.model.shows(p)) {
+            return self.touch();
+        }
         self.model.event = Some(event);
         if self.inside {
             self.cancel(Timer::Event)
@@ -576,6 +628,7 @@ impl App {
         self.cancel(Timer::Hover);
         self.cancel(Timer::Peek);
         self.model.open = open;
+        self.model.near &= open;
         self.over = None;
         if open && self.model.game {
             self.after(Timer::Leave, GAME_STAY_MS);
@@ -643,11 +696,18 @@ impl App {
         self.cancel(Timer::Event);
         if self.may_hover() {
             self.after(Timer::Hover, HOVER_MS);
+        } else if self.model.view() == View::Hide && self.model.settings.hide {
+            // It opens by a click, so there has to be something to click.
+            self.model.near = true;
+            self.touch();
         }
     }
 
     fn leave(&mut self) {
         self.inside = false;
+        if self.model.arrange.is_some() {
+            return;
+        }
         if self.over.take().is_some() {
             self.refresh();
         }
@@ -669,16 +729,35 @@ impl App {
     }
 
     fn spot(&self, at: LPARAM) -> (f64, f64) {
-        let part = |shift: u32| (at.0 >> shift & 0xffff) as u16 as i16 as f64 / self.scale;
-        (part(0), part(16))
+        let part = |shift: u32| (at.0 >> shift & 0xffff) as u16 as i16 as f64;
+        ((part(0) - self.left) / self.scale, part(16) / self.scale)
     }
 
     fn hit(&self, at: LPARAM) -> Option<Hit> {
         let (x, y) = self.spot(at);
-        self.model.plan().hit(x, y)
+        match self.model.plan().hit(x, y) {
+            // The files piece can also be there without any.
+            Some(Hit::File) if self.model.held.is_empty() => {
+                (self.model.view() == View::Rest).then_some(Hit::Open)
+            }
+            hit => hit,
+        }
     }
 
     fn mouse_move(&mut self, at: LPARAM) {
+        let (x, y) = self.spot(at);
+        if let Some(a) = &mut self.model.arrange {
+            match a.moved(&mut self.model.settings, x, y) {
+                Moved::Nothing => {}
+                Moved::Slid(p, to) => {
+                    if let Some(r) = &mut self.render {
+                        let _ = r.slide(p as usize, to);
+                    }
+                }
+                Moved::Changed => self.refresh(),
+            }
+            return;
+        }
         if !self.inside {
             let mut t = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -689,15 +768,17 @@ impl App {
             let _ = unsafe { TrackMouseEvent(&mut t) };
             self.enter();
         }
-        let (hit, (x, y)) = (self.hit(at), self.spot(at));
-        let main = self.model.plan().shapes()[0].l;
+        let hit = self.hit(at);
+        let bar = self.press.and_then(|p| self.model.plan().bar(p));
         match self.press {
             Some(Hit::Seek(_)) => {
-                let bar = layout::seek_bar(self.model.length());
-                return self.slide(Hit::Seek(layout::along(bar, x - main)));
+                return self.slide(Hit::Seek(bar.map_or(0.0, |b| layout::along(b, x))));
             }
             Some(Hit::Volume(_)) => {
-                return self.act(Hit::Volume(layout::along(layout::VOLUME, x - main)));
+                if let Some(bar) = bar {
+                    self.act(Hit::Volume(layout::along(bar, x)));
+                }
+                return;
             }
             Some(Hit::File) if !self.model.held.is_empty() => {
                 if (x - self.press_at.0).hypot(y - self.press_at.1) > PULL {
@@ -729,9 +810,12 @@ impl App {
     }
 
     fn mouse_down(&mut self, at: LPARAM) {
-        self.press = self.hit(at);
         self.press_at = self.spot(at);
         unsafe { SetCapture(self.input) };
+        if let Some(a) = &mut self.model.arrange {
+            return a.down(&self.model.settings, self.press_at.0, self.press_at.1);
+        }
+        self.press = self.hit(at);
         match self.press {
             Some(h @ Hit::Seek(_)) => self.slide(h),
             Some(h @ Hit::Volume(_)) => self.act(h),
@@ -741,6 +825,18 @@ impl App {
     }
 
     fn mouse_up(&mut self, at: LPARAM) {
+        let ((x, y), from) = (self.spot(at), self.press_at);
+        if let Some(a) = &mut self.model.arrange {
+            let s = &mut self.model.settings;
+            let dragged = a.held().is_some();
+            let away = |(x, y)| a.outside(s, x, y);
+            let leaving = !dragged && away(from) && away((x, y));
+            return match a.up(s, x, y) {
+                Some(what) => self.arrange_act(what),
+                None if leaving => self.arrange(false),
+                None => self.arranged(),
+            };
+        }
         let Some(pressed) = self.press.take() else { return };
         if let Hit::Seek(_) = pressed {
             // Only ask once, on letting go. Some music apps stutter otherwise.
@@ -751,6 +847,78 @@ impl App {
         } else {
             self.refresh();
         }
+    }
+
+    /// Start or stop moving pieces around.
+    fn arrange(&mut self, on: bool) {
+        if on == self.model.arrange.is_some() {
+            return;
+        }
+        for t in [Timer::Hover, Timer::Leave, Timer::Event, Timer::Peek] {
+            self.cancel(t);
+        }
+        if let Some(a) = &mut self.model.arrange {
+            a.cancel(&mut self.model.settings);
+        }
+        self.model.arrange = on.then(Arrange::default);
+        self.model.event = None;
+        (self.model.open, self.model.near, self.inside, self.press) = (false, false, false, None);
+        self.over = None;
+        let _ = self.model.settings.save();
+        let _ = self.rebuild();
+        self.touch();
+        unsafe {
+            let front = GetForegroundWindow();
+            if on {
+                // Opening a menu makes us the window in use, and that remembers the real one.
+                if front != self.host {
+                    self.back = front;
+                }
+                let _ = SetForegroundWindow(self.input);
+                let _ = SetFocus(Some(self.input));
+            } else if front == self.input {
+                let _ = SetForegroundWindow(self.back);
+            }
+        }
+        if !on {
+            self.check_game();
+            prefs::refresh();
+        }
+    }
+
+    fn arrange_act(&mut self, what: arrange::Do) {
+        if what == arrange::Do::Done {
+            return self.arrange(false);
+        }
+        if let Some(a) = &mut self.model.arrange {
+            a.act(&mut self.model.settings, what);
+        }
+        self.arranged();
+    }
+
+    fn arranged(&mut self) {
+        let _ = self.model.settings.save();
+        self.touch();
+        prefs::refresh();
+    }
+
+    fn arrange_key(&mut self, vk: VIRTUAL_KEY) {
+        let held = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
+        let Some(a) = &mut self.model.arrange else { return };
+        if a.held().is_some() {
+            return;
+        }
+        let s = &mut self.model.settings;
+        match vk {
+            VK_LEFT | VK_UP => a.nudge(s, true),
+            VK_RIGHT | VK_DOWN => a.nudge(s, false),
+            VK_TAB => a.next(s, held(VK_SHIFT)),
+            VK_DELETE | VK_BACK => return self.arrange_act(arrange::Do::TakeOut),
+            VK_RETURN => return self.arrange_act(arrange::Do::Done),
+            VK_Z if held(VK_CONTROL) => return self.arrange_act(arrange::Do::Undo),
+            _ => return,
+        }
+        self.arranged();
     }
 
     /// Follow the pointer along the seek bar.
@@ -775,16 +943,20 @@ impl App {
                 self.touch();
             }
             Hit::Volume(to) => self.set_volume((to * 100.0).round() as i32),
-            Hit::Bubble(Bubble::Timer) => {
+            Hit::Piece(Piece::Timer) => {
                 let now = self.now();
                 self.model.tap_timer(now);
                 self.timer_changed();
             }
-            Hit::Bubble(Bubble::Mic) => {
+            Hit::Piece(Piece::Mic) => {
                 self.toggle_mic();
                 self.touch();
             }
-            Hit::Bubble(_) => {}
+            Hit::Piece(Piece::Output) => {
+                self.switch_output();
+                self.touch();
+            }
+            Hit::Piece(_) => {}
             // Shows which file it is.
             Hit::File => self.flash(Event::File, EVENT_MS),
             Hit::Done => {
@@ -796,15 +968,19 @@ impl App {
                 self.flash(Event::Mic, EVENT_MS);
             }
             Hit::Output => {
-                // Windows reports the new device back, which updates the picture.
-                if self.model.levels.can_switch
-                    && let Some(a) = &self.audio
-                    && a.switch_output().is_err()
-                {
-                    self.model.levels.can_switch = false;
-                }
+                self.switch_output();
                 self.flash(Event::Volume, EVENT_MS);
             }
+        }
+    }
+
+    fn switch_output(&mut self) {
+        // Windows reports the new device back, which updates the picture.
+        if self.model.levels.can_switch
+            && let Some(a) = &self.audio
+            && a.switch_output().is_err()
+        {
+            self.model.levels.can_switch = false;
         }
     }
 
@@ -837,10 +1013,13 @@ impl App {
     }
 
     fn scroll(&mut self, up: bool, at: LPARAM) {
+        if self.model.arrange.is_some() {
+            return;
+        }
         let mut p = POINT { x: at.0 as i16 as i32, y: (at.0 >> 16) as i16 as i32 };
         let _ = unsafe { ScreenToClient(self.input, &mut p) };
         let (x, y) = (p.x as f64 / self.scale, p.y as f64 / self.scale);
-        if self.model.plan().hit(x, y) == Some(Hit::Bubble(Bubble::Timer)) {
+        if self.model.plan().hit(x, y) == Some(Hit::Piece(Piece::Timer)) {
             let now = self.now();
             self.model.nudge_timer(up, now);
             let _ = self.model.settings.save();
@@ -929,12 +1108,13 @@ impl App {
                     self.start_timer(self.model.settings.minutes);
                 }
             }
-            CMD_PAUSE => self.act(Hit::Bubble(Bubble::Timer)),
+            CMD_PAUSE => self.act(Hit::Piece(Piece::Timer)),
             CMD_MIC => self.act(Hit::Mic),
             CMD_LET_GO => {
                 self.model.held.clear();
                 self.touch();
             }
+            CMD_ARRANGE => self.arrange(true),
             m if m > CMD_MINUTES => self.start_timer((m - CMD_MINUTES) as u32),
             CMD_QUIT => unsafe { PostQuitMessage(0) },
             _ => {}
@@ -952,7 +1132,7 @@ impl App {
         } else if is(Timer::Leave) {
             if self.model.game && self.in_use() {
                 self.after(Timer::Leave, GAME_STAY_MS);
-            } else if self.model.open {
+            } else if self.model.open || self.model.near {
                 self.set_open(false);
             }
         } else if is(Timer::Event) {
@@ -1070,6 +1250,13 @@ pub(crate) fn change(show: bool, f: impl FnOnce(&mut Settings)) {
     });
 }
 
+/// Let the person move pieces around, once the caller is done.
+pub(crate) fn arrange() {
+    with(|a| unsafe {
+        let _ = PostMessageW(Some(a.host), WM_COMMAND, WPARAM(CMD_ARRANGE), LPARAM(0));
+    });
+}
+
 /// Give up the shortcut for a while, so its keys reach the settings window.
 pub(crate) fn pause_shortcut(on: bool) {
     with(|a| {
@@ -1134,7 +1321,7 @@ pub(crate) fn key_of(vk: VIRTUAL_KEY, scan: u32) -> Option<Key> {
 /// Files are being dragged over the notch. Returns whether it wants them.
 pub(crate) fn drag_enter(files: &[PathBuf]) -> bool {
     with(|a| {
-        if a.dragging || a.model.game {
+        if a.dragging || a.model.game || a.model.arrange.is_some() {
             return false;
         }
         for t in [Timer::Hover, Timer::Leave, Timer::Event, Timer::Peek] {
@@ -1230,6 +1417,7 @@ fn tray_menu(host: HWND) -> Result<usize> {
         let usable = |on| if on { MF_STRING } else { MF_GRAYED };
         AppendMenuW(menu, MF_STRING, CMD_SETTINGS, w!("Open Float"))?;
         SetMenuDefaultItem(menu, CMD_SETTINGS as u32, 0)?;
+        AppendMenuW(menu, MF_STRING, CMD_ARRANGE, w!("Arrange notch"))?;
         AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
         let play = if playing { w!("Pause music") } else { w!("Play music") };
         AppendMenuW(menu, usable(song), CMD_MUSIC, play)?;
@@ -1261,6 +1449,7 @@ fn tray_menu(host: HWND) -> Result<usize> {
         AppendMenuW(menu, MF_STRING, CMD_QUIT, w!("Quit Float"))?;
         let mut at = POINT::default();
         GetCursorPos(&mut at)?;
+        with(|a| a.back = GetForegroundWindow());
         // Without this the menu stays open when the user clicks elsewhere.
         let _ = SetForegroundWindow(host);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
@@ -1281,10 +1470,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = unsafe { ReleaseCapture() };
             Some(())
         }
-        WM_CAPTURECHANGED => with(|a| a.press = None),
+        WM_RBUTTONUP => {
+            // The same menu as the tray icon.
+            if let Some(host) = with(|a| a.model.arrange.is_none().then_some(a.host)).flatten() {
+                command(tray_menu(host).unwrap_or(0));
+            }
+            Some(())
+        }
+        WM_KEYDOWN => with(|a| a.arrange_key(VIRTUAL_KEY(wp.0 as u16))),
+        // The person went on to another window. Everything is saved already.
+        WM_KILLFOCUS => with(|a| a.arrange(false)),
+        WM_CAPTURECHANGED => with(|a| {
+            a.press = None;
+            if let Some(b) = &mut a.model.arrange
+                && b.held().is_some()
+            {
+                b.cancel(&mut a.model.settings);
+                a.refresh();
+            }
+        }),
         WM_MOUSEWHEEL => with(|a| a.scroll((wp.0 >> 16) as u16 as i16 > 0, lp)),
         WM_TIMER => with(|a| a.timer(wp.0)),
         WM_HOTKEY => with(|a| match wp.0 as i32 {
+            _ if a.model.arrange.is_some() => a.arrange(false),
             HOTKEY_TOGGLE if a.model.game && !a.model.settings.games => {}
             HOTKEY_TOGGLE => {
                 a.model.event = None;

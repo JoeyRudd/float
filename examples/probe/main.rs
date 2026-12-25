@@ -4,6 +4,7 @@
 //!     cargo run --release --example probe -- check     # motion, clicks, game shortcut, window and tray
 //!     cargo run --release --example probe -- live      # music, volume and mic
 //!     cargo run --release --example probe -- settings  # the settings window
+//!     cargo run --release --example probe -- arrange   # moving pieces around, and hiding, about 20 s
 //!     cargo run --release --example probe -- files     # file drop and timer, about 70 s
 //!     cargo run --release --example probe -- direct    # how game frames reach the screen, about 40 s
 //!     cargo run --release --example probe -- delay     # delay added to a game's frames, about 40 s
@@ -27,8 +28,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use float::app::*;
-use float::layout::{Extras, Plan, Rect, SHAPES, View, WIN_H, WIN_W};
+use float::arrange::{Arrange, Do, HEIGHT, ZOOM};
+use float::layout::{BENCH_TOP, Plan, Rect, SHAPES, View, WIN_H, WIN_W, seat};
 use float::motion::MOVE;
+use float::pieces::{Piece, Step, When, grid, placed, resting};
 use float::settings::*;
 use music::{Music, SONGS};
 use windows::Win32::Foundation::*;
@@ -63,12 +66,13 @@ struct Float {
     k: f64,
 }
 
-fn shapes(view: View, timer: bool) -> [Rect; SHAPES] {
-    beside(view, Extras { timer, file: false })
+fn shapes(view: View) -> [Rect; SHAPES] {
+    Plan::new(view).shapes()
 }
 
-fn beside(view: View, extras: Extras) -> [Rect; SHAPES] {
-    Plan { extras, ..Plan::new(view) }.shapes()
+/// The closed notch while it shows these.
+fn resting_with(rest: &[Piece]) -> [Rect; SHAPES] {
+    Plan { rest: rest.to_vec(), ..Plan::new(View::Rest) }.shapes()
 }
 
 fn settings_file() -> PathBuf {
@@ -313,7 +317,7 @@ fn check() -> bool {
     let f = Float::start();
 
     // Motion: follow the left edge while it opens and compare it with the CSS curve.
-    let (from, to) = (shapes(View::Play, false)[0].l * f.k, shapes(View::Full, false)[0].l * f.k);
+    let (from, to) = (shapes(View::Rest)[0].l * f.k, shapes(View::Full)[0].l * f.k);
     let row = (26.0 * f.k) as i32;
     let mut seen = Vec::new();
     f.hotkey(OPEN_OR_CLOSE);
@@ -349,7 +353,7 @@ fn check() -> bool {
 
     // Gaps, asked of Windows itself.
     r.line(open_now(&f), "open notch takes clicks", String::new());
-    let gaps = [(520.0, 60.0), (590.0, 64.0), (350.0, 126.0), (38.0, 60.0), (350.0, 3.0)];
+    let gaps = [(525.0, 60.0), (590.0, 64.0), (350.0, 126.0), (34.0, 60.0), (350.0, 3.0)];
     let through = gaps.iter().filter(|(x, y)| f.under(*x, *y) == back).count();
     r.line(
         through == gaps.len(),
@@ -357,8 +361,8 @@ fn check() -> bool {
         format!("{through} of {}", gaps.len()),
     );
     let clicks = CLICKS.load(SeqCst);
-    if f.under(520.0, 60.0) == back {
-        point_at(f.screen(520.0, 60.0));
+    if f.under(525.0, 60.0) == back {
+        point_at(f.screen(525.0, 60.0));
         wait(30);
         real_click();
         wait(100);
@@ -418,7 +422,7 @@ fn check() -> bool {
         r.line(hidden(), "nothing shows over the game", String::new());
         send(&[key(0x38, false), key(0x29, false), key(0x29, true), key(0x38, true)]);
         wait(700);
-        let r0 = shapes(View::Full, false)[0];
+        let r0 = shapes(View::Full)[0];
         let p = f.screen(r0.l + 250.0, r0.t + 60.0);
         let drawn = capture(p.x, p.y, 1, 1)[0] == 0;
         r.line(open_now(&f) && drawn, "Alt + ` opens it over the game", String::new());
@@ -516,7 +520,7 @@ fn live() -> bool {
     let back = backdrop(width / 2 - 450, 0, 900, 220, true);
     wait(200);
     let f = Float::start();
-    let o = shapes(View::Full, false)[0];
+    let o = shapes(View::Full)[0];
     let pixel = |x: f64, y: f64| {
         let p = f.screen(o.l + x, o.t + y);
         capture(p.x, p.y, 1, 1)[0]
@@ -525,7 +529,7 @@ fn live() -> bool {
         |a: u32, b: u32| [0, 8, 16].iter().all(|s| (a >> s & 255).abs_diff(b >> s & 255) < 6);
     // Dims after 5 s and takes 1.2 s over it. After that only the bars can change.
     wait(6500);
-    let pill = shapes(View::Play, false)[0];
+    let pill = shapes(View::Rest)[0];
     let at = f.screen(pill.l + 188.0, pill.t);
     let mut seen = Vec::new();
     for _ in 0..8 {
@@ -554,12 +558,12 @@ fn live() -> bool {
         f.click(o.l + x, o.t + y);
         wait(250);
     };
-    press(293.0, 88.0);
+    press(298.0, 88.0);
     let sought = f.music.state.lock().unwrap().sought;
     let half = SONGS[0].3 as f64 / 2.0;
     let ok = sought.is_some_and(|s| (s - half).abs() < 2.0);
     r.line(ok, "seek reaches the music app", format!("{sought:?} s, wanted {half}"));
-    press(442.0, 32.0);
+    press(452.0, 32.0);
     r.line(f.music.state.lock().unwrap().song == 1, "next reaches the music app", String::new());
     wait(700);
     if !open_now(&f) {
@@ -568,7 +572,7 @@ fn live() -> bool {
     }
     let cover = pixel(56.0, 20.0);
     r.line(near(cover, SONGS[1].2), "then shows the new cover", format!("{cover:06x}"));
-    press(398.0, 32.0);
+    press(408.0, 32.0);
     r.line(f.music.state.lock().unwrap().paused, "pause reaches the music app", String::new());
     f.hotkey(CLOSE);
     wait(1600);
@@ -669,14 +673,15 @@ fn settings() -> bool {
     let (got, want) = ((size.right - size.left) as f64, WIN_W * f.k * 1.15);
     r.line((got - want).abs() < 2.0, "Large makes it bigger", format!("{got} px, wanted {want}"));
     win.page(1);
-    // Mic, then PC load when idle, without RAM, and no volume pop-ups.
-    win.click(770.0, 247.0);
-    win.click(815.0, 312.0);
-    win.click(810.0, 377.0);
-    win.click(730.0, 442.0);
+    // Show the whole cover, and leave out RAM.
+    win.click(810.0, 202.0);
+    win.click(810.0, 267.0);
     win.page(2);
+    // Open by a click, hide, no volume pop-ups, no animation.
     win.click(820.0, 137.0);
     win.click(830.0, 202.0);
+    win.click(730.0, 267.0);
+    win.click(830.0, 332.0);
     win.page(3);
     win.click(830.0, 137.0);
     win.click(830.0, 202.0);
@@ -685,10 +690,10 @@ fn settings() -> bool {
     let want = Settings {
         theme: Theme::Light,
         size: Size::Large,
-        bubbles: [Bubble::Clock, Bubble::Mic],
+        cover: Cover::Whole,
+        hide: true,
         load: [true, true, false],
         popups: [false, true],
-        idle: Idle::Load,
         open_on: OpenOn::Click,
         motion: Motion::Off,
         dim: false,
@@ -732,12 +737,19 @@ fn settings() -> bool {
     f.hotkey(CLOSE);
     wait(300);
 
-    // That run was set to open on click, show PC load when idle and stay out of games.
+    // That run was set to hide, open on click and stay out of games.
     let mut pointer = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pointer) };
     let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let away = POINT { x: width / 2, y: height - 200 };
-    let p = f.screen(350.0, 20.0);
+    let (edge, p) = (f.screen(350.0, 2.0), f.screen(350.0, 20.0));
+    let visible = || unsafe { IsWindowVisible(f.host) }.as_bool();
+    point_at(away);
+    wait(900);
+    let hidden = !visible();
+    point_at(edge);
+    wait(900);
+    r.line(hidden && visible(), "hides until the pointer is there", String::new());
     // The bottom left corner of the open notch, whatever the size setting is.
     let opened = || capture(f.screen(130.0, 90.0).x, f.screen(130.0, 90.0).y, 1, 1)[0] != BACK;
     point_at(p);
@@ -748,10 +760,7 @@ fn settings() -> bool {
     r.line(!hovered && opened(), "opens on a click, not on hover", String::new());
     point_at(away);
     wait(700);
-    f.music.pause(true);
-    wait(1500);
-    let shown = unsafe { IsWindowVisible(f.host) }.as_bool();
-    r.line(shown, "PC load stays when the music stops", String::new());
+    r.line(!visible(), "hides again once the pointer has left", String::new());
     let game = backdrop(0, 0, width, height, false);
     let _ = unsafe { SetForegroundWindow(game) };
     if unsafe { GetForegroundWindow() } != game && f.under(350.0, 400.0) == game {
@@ -768,11 +777,139 @@ fn settings() -> bool {
     wait(1200);
 
     let win = Window::open(&f);
-    win.click(92.0, 453.0);
+    win.click(92.0, 476.0);
     r.line(saved() == Settings::default(), "Restore defaults", String::new());
     win.click(856.0, 20.0);
     let gone = unsafe { FindWindowW(SETTINGS_CLASS, None) }.is_err();
     r.line(gone, "the close button closes it", String::new());
+    let _ = unsafe { DestroyWindow(back) };
+    r.0
+}
+
+/// Clicks and drags in arrange mode, posted so the real pointer stays put.
+struct Bench<'a> {
+    f: &'a Float,
+    /// What the notch should be doing, worked out by the same code.
+    a: Arrange,
+}
+
+impl Bench<'_> {
+    fn area(&self) -> RECT {
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(self.f.host, &mut r).unwrap() };
+        r
+    }
+
+    fn post(&self, msg: u32, (x, y): (f64, f64)) {
+        let r = self.area();
+        let (w, h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        let k = (self.f.k * ZOOM).min(w / WIN_W * 0.96).min(h / HEIGHT);
+        let left = ((w - WIN_W * k) / 2.0).round();
+        let at = LPARAM(((y * k) as isize) << 16 | (left + x * k) as isize);
+        let _ = unsafe { PostMessageW(Some(self.f.input), msg, WPARAM(1), at) };
+    }
+
+    fn middle(&self, what: Do) -> (f64, f64) {
+        let s = saved();
+        if let Do::Piece(p) = what {
+            let i = s.open.iter().position(|o| o.piece == p).expect("in the open notch");
+            return seat(grid(&s.open).unwrap()[i], BENCH_TOP).middle();
+        }
+        let bench = self.a.bench(&s);
+        for (area, panel) in [(bench.bar, false), (bench.panel, true)] {
+            if let Some(c) = self.a.controls(&s, panel).iter().find(|c| c.what == what) {
+                let (x, y) = c.at.middle();
+                return (area.l + x, area.t + y);
+            }
+        }
+        panic!("{what:?} is not on screen");
+    }
+
+    fn click(&mut self, what: Do) {
+        let at = self.middle(what);
+        self.a.act(&mut saved(), what);
+        self.post(WM_LBUTTONDOWN, at);
+        self.post(WM_LBUTTONUP, at);
+        wait(500);
+    }
+
+    /// Leaves the button down.
+    fn pull(&self, what: Do, to: (f64, f64)) {
+        let from = self.middle(what);
+        self.post(WM_LBUTTONDOWN, from);
+        for i in 1..=30 {
+            let t = i as f64 / 30.0;
+            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.post(WM_MOUSEMOVE, at);
+            wait(10);
+        }
+        wait(500);
+    }
+
+    fn drop(&mut self, what: Piece, at: (f64, f64)) {
+        self.post(WM_LBUTTONUP, at);
+        self.a.picked = Some(what);
+        wait(500);
+    }
+
+    fn picture(&self, dir: Option<&String>, name: &str) {
+        if let Some(dir) = dir {
+            std::fs::create_dir_all(dir).unwrap();
+            let r = self.area();
+            let (w, h) = (r.right - r.left, r.bottom - r.top);
+            save(format!("{dir}/arrange-{name}.bmp"), r.left, r.top, w, h);
+        }
+    }
+}
+
+/// Moving pieces around on the notch, and a notch that hides.
+fn arrange(dir: Option<&String>) -> bool {
+    let mut r = Report(true);
+    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let back = backdrop(width / 2 - 450, 0, 900, 220, true);
+    wait(200);
+    let f = Float::start();
+    let small = |f: &Float| {
+        let mut at = RECT::default();
+        unsafe { GetWindowRect(f.host, &mut at).unwrap() };
+        ((at.right - at.left) as f64 - WIN_W * f.k).abs() < 2.0
+    };
+    let _ = unsafe { AllowSetForegroundWindow(f.child.id()) };
+    f.command(CMD_ARRANGE);
+    wait(900);
+    let mut b = Bench { f: &f, a: Arrange::default() };
+    r.line(!small(&f), "arranging takes the whole monitor", String::new());
+    b.picture(dir, "1-start");
+    b.pull(Do::Shelf(Piece::Timer), (100.0, 60.0));
+    b.picture(dir, "2-dragging");
+    b.drop(Piece::Timer, (100.0, 60.0));
+    let first = saved().open.first().map(|p| p.piece);
+    r.line(first == Some(Piece::Timer), "a dragged piece lands where it is let go", String::new());
+    b.picture(dir, "3-dropped");
+    b.pull(Do::Piece(Piece::Clock), (350.0, 400.0));
+    b.post(WM_LBUTTONUP, (350.0, 400.0));
+    b.a.picked = None;
+    wait(500);
+    let gone = !saved().open.iter().any(|p| p.piece == Piece::Clock);
+    r.line(gone, "dragging it off puts it away", String::new());
+    b.click(Do::Piece(Piece::Music));
+    b.click(Do::Cover(Cover::Whole));
+    r.line(saved().cover == Cover::Whole, "the whole cover can be shown", String::new());
+    b.picture(dir, "4-music");
+    b.click(Do::Closed(true));
+    b.click(Do::Shelf(Piece::Clock));
+    let ok = saved().closed.last() == Some(&resting(Piece::Clock, When::Always));
+    r.line(ok, "a click adds a piece to the closed notch", String::new());
+    b.picture(dir, "5-closed");
+    b.click(Do::Hide);
+    b.click(Do::Done);
+    wait(900);
+    let visible = || unsafe { IsWindowVisible(f.host) }.as_bool();
+    r.line(small(&f) && !visible(), "done hides it when told to", String::new());
+    f.hotkey(OPEN_OR_CLOSE);
+    wait(700);
+    r.line(visible(), "the shortcut still opens it", String::new());
+    b.picture(dir, "6-open");
     let _ = unsafe { DestroyWindow(back) };
     r.0
 }
@@ -791,7 +928,11 @@ fn files(dir: Option<&String>) -> bool {
     dragging::show(file.clone(), from, to);
     wait(300);
     let f = Float::with(&Settings {
-        bubbles: [Bubble::Clock, Bubble::Timer],
+        open: vec![
+            placed(Piece::Music, Step::Large),
+            placed(Piece::Clock, Step::Medium),
+            placed(Piece::Timer, Step::Medium),
+        ],
         minutes: 2,
         ..Settings::default()
     });
@@ -807,7 +948,8 @@ fn files(dir: Option<&String>) -> bool {
     // Scroll over the timer bubble, then tap it.
     f.hotkey(OPEN_OR_CLOSE);
     wait(600);
-    let bubble = shapes(View::Full, false)[2];
+    let bubble =
+        Plan { open: saved().open, ..Plan::new(View::Full) }.shapes()[Piece::Timer as usize];
     let at = f.screen(bubble.l + 60.0, bubble.t + 26.0);
     let down = (-120i16 as u16 as usize) << 16;
     let at = LPARAM((at.y as isize) << 16 | at.x as isize);
@@ -819,7 +961,7 @@ fn files(dir: Option<&String>) -> bool {
     wait(300);
     f.hotkey(CLOSE);
     wait(700);
-    let side = shapes(View::Play, true)[1];
+    let side = resting_with(&[Piece::Music, Piece::Timer])[Piece::Timer as usize];
     let on = |s: Rect| f.under(s.l + s.w / 2.0, s.t + s.h / 2.0) == f.input;
     r.line(on(side), "the timer joins the song", String::new());
 
@@ -835,8 +977,8 @@ fn files(dir: Option<&String>) -> bool {
         send(&[INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } }]);
         wait(120);
     };
-    let extras = Extras { timer: true, file: true };
-    let held = beside(View::Play, extras)[3];
+    let files = Piece::Files as usize;
+    let held = resting_with(&[Piece::Music, Piece::Timer, Piece::Files])[files];
     point_at(middle(from));
     wait(100);
     button(MOUSEEVENTF_LEFTDOWN);
@@ -856,7 +998,7 @@ fn files(dir: Option<&String>) -> bool {
     f.hotkey(OPEN_OR_CLOSE);
     wait(600);
     notch("4-open");
-    let big = beside(View::Full, extras)[3];
+    let big = Plan { open: saved().open_holding(true), ..Plan::new(View::Full) }.shapes()[files];
     r.line(on(big), "the open notch shows the file too", String::new());
     f.hotkey(CLOSE);
     wait(600);
@@ -879,7 +1021,7 @@ fn files(dir: Option<&String>) -> bool {
     f.music.pause(true);
     wait(1500);
     notch("5-timer");
-    let done = shapes(View::Done, false)[0];
+    let done = shapes(View::Done)[0];
     // Wider than the timer it replaces.
     let ended = || f.under(done.l + 6.0, done.t + 18.0) == f.input;
     r.line(!ended(), "still counting", String::new());
@@ -1200,9 +1342,9 @@ fn shots(dir: &str) -> bool {
             save(format!("{dir}/{t}-settings-{page}.bmp"), r.left, r.top, w, h);
         }
         win.page(1);
-        win.click(775.0, 247.0);
+        win.click(810.0, 202.0);
         wait(700);
-        notch("4-open-mic");
+        notch("4-open-whole-cover");
         if *theme == Theme::Black {
             f.hotkey(CLOSE);
             f.music.pause(true);
@@ -1223,6 +1365,7 @@ fn main() {
         Some("check") => check(),
         Some("live") => live(),
         Some("settings") => settings(),
+        Some("arrange") => arrange(args.get(2)),
         Some("files") => files(args.get(2)),
         Some("direct") => direct(),
         Some("delay") => delay(),
@@ -1231,7 +1374,7 @@ fn main() {
         Some("shots") => shots(args.get(2).map_or("shots", |s| s)),
         _ => {
             println!(
-                "use: probe check | live | settings | files | direct | delay | monitors | measure | shots DIR"
+                "use: probe check | live | settings | arrange | files | direct | delay | monitors | measure | shots DIR"
             );
             false
         }

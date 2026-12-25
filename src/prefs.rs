@@ -21,13 +21,14 @@ use windows_numerics::Matrix3x2;
 
 use crate::app::{self, Preview};
 use crate::draw::{At, Canvas, PLUS, TICK, color, span};
+use crate::pieces::Piece;
 use crate::settings::*;
 use crate::startup;
 use crate::theme::Palette;
 
 pub const CLASS: PCWSTR = w!("FloatSettings");
 const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 489.0;
+const HEIGHT: f32 = 512.0;
 const LEFT: f32 = 216.0;
 const RIGHT: f32 = 848.0;
 /// Top of the first thing under a page's heading.
@@ -52,13 +53,14 @@ enum Do {
     Theme(Theme),
     Accent(Accent),
     Size(Size),
-    Slot(usize),
-    Bubble(Bubble),
+    /// Move pieces around on the notch itself.
+    Arrange,
+    Cover(Cover),
     /// One of `READINGS`.
     Reading(usize),
     /// One of `POPUPS`.
     Popup(usize),
-    Idle(Idle),
+    Hide,
     OpenOn(OpenOn),
     ShowOn(ShowOn),
     Motion(Motion),
@@ -75,8 +77,6 @@ struct Prefs {
     hwnd: HWND,
     target: Option<ID2D1HwndRenderTarget>,
     page: Page,
-    /// The bubble being changed: 0 is the upper one.
-    slot: usize,
     recording: bool,
     /// Why the last key press was turned down.
     refused: Option<&'static str>,
@@ -153,7 +153,6 @@ pub fn open() -> Result<()> {
                 hwnd,
                 target: None,
                 page: Page::Look,
-                slot: 1,
                 recording: false,
                 refused: None,
                 startup: startup::is_on(),
@@ -356,7 +355,7 @@ impl Prefs {
         self.frame(d)?;
         match self.page {
             Page::Look => self.look(d, p)?,
-            Page::Contents => self.contents(d, p)?,
+            Page::Contents => self.contents(d, &p.settings)?,
             Page::Behaviour => self.behaviour(d, &p.settings)?,
             Page::Care => care(d, &p.settings)?,
             Page::Games => self.games(d, &p.settings)?,
@@ -454,53 +453,45 @@ impl Prefs {
         d.choose(mid, Size::ALL, s.size, Size::label, Do::Size)
     }
 
-    fn contents(&self, d: &mut Painter, p: &Preview) -> Result<()> {
-        let s = &p.settings;
+    fn contents(&self, d: &mut Painter, s: &Settings) -> Result<()> {
         d.heading("Contents")?;
-        d.c.inside([LEFT, TOP, 476.0, 96.0, 22.0], || {
-            d.c.fill(0.0, 0.0, 476.0, 96.0, 0.0, d.look.field)?;
-            d.c.cover(p.art.as_deref(), 96.0)
-        })?;
-        let music = [span("Music", 14.0, 500, d.look.muted)];
-        d.c.text(&music, At::Left(LEFT + 114.0), TOP + 48.0)?;
-        for (slot, bubble) in s.bubbles.iter().enumerate() {
-            let (x, y) = (700.0, TOP + 52.0 * slot as f32);
-            let off = *bubble == Bubble::Off;
-            if off {
-                d.c.ring([x, y, 148.0, 44.0, 18.0], -1.0, 1.0, d.look.track)?;
-            } else {
-                d.c.fill(x, y, 148.0, 44.0, 18.0, d.look.field)?;
-            }
-            let on = slot == self.slot;
-            if on {
-                d.chosen([x, y, 148.0, 44.0, 18.0])?;
-            }
-            let ink = if off { d.look.muted } else { d.look.text };
-            let name = [span(bubble.label(), 14.0, if on { 600 } else { 500 }, ink)];
-            d.c.text(&name, At::Middle(x + 74.0), y + 22.0)?;
-            d.zone(x, y, 148.0, 44.0, Do::Slot(slot));
-        }
-        let name = ["Upper bubble shows", "Lower bubble shows"][self.slot];
-        let mid = d.row(214.0, name, "")?;
-        d.choose(mid, Bubble::ALL, s.bubbles[self.slot], Bubble::label, Do::Bubble)?;
-        let mid = d.row(279.0, "With nothing playing", "")?;
-        d.choose(mid, Idle::ALL, s.idle, Idle::label, Do::Idle)?;
-        let one = s.load.iter().filter(|on| **on).count() == 1;
-        let mid = d.row(344.0, "PC load shows", if one { "At least one stays on" } else { "" })?;
-        d.pick(mid, &READINGS, &s.load, Do::Reading)?;
-        let mid = d.row(409.0, "Pop up when changed", "")?;
-        d.pick(mid, &POPUPS, &s.popups, Do::Popup)
+        let note = "Choose what it shows and drag things where you want them";
+        let mid = d.row(TOP, "Pieces of the notch", note)?;
+        let name = [span("Arrange notch", 14.0, 600, d.look.window)];
+        let w = d.c.measure(&name)? + 32.0;
+        d.c.fill(RIGHT - w, mid - 20.0, w, 40.0, 6.0, d.look.chosen)?;
+        d.c.text(&name, At::Middle(RIGHT - w / 2.0), mid)?;
+        d.zone(RIGHT - w, mid - 20.0, w, 40.0, Do::Arrange);
+        let note = match s.cover {
+            Cover::Blend => "Cropped to run into the edge of the notch",
+            Cover::Whole => "The whole album cover or video picture",
+        };
+        let mid = d.row(TOP + 65.0, "Music cover", note)?;
+        d.choose(mid, Cover::ALL, s.cover, Cover::label, Do::Cover)?;
+        let every = Settings { load: [true; 3], ..s.clone() };
+        let note = match s.readings() {
+            1 => "At least one stays on",
+            _ if !every.closed_fits() => "The closed notch is too full for all three",
+            _ => "",
+        };
+        let mid = d.row(TOP + 130.0, "PC load shows", note)?;
+        d.pick(mid, &READINGS, &s.load, Do::Reading)
     }
 
     fn behaviour(&self, d: &mut Painter, s: &Settings) -> Result<()> {
         d.heading("Behaviour")?;
         let mid = d.row(TOP, "Open the notch by", "")?;
         d.choose(mid, OpenOn::ALL, s.open_on, OpenOn::label, Do::OpenOn)?;
-        let mid = d.row(TOP + 65.0, "Animation", "")?;
+        let note = "Touch the top middle of the screen with your mouse to bring it back";
+        let mid = d.row(TOP + 65.0, "Hide until I point at it", note)?;
+        d.switch(mid, s.hide, Do::Hide)?;
+        let mid = d.row(TOP + 130.0, "Pop up when changed", "")?;
+        d.pick(mid, &POPUPS, &s.popups, Do::Popup)?;
+        let mid = d.row(TOP + 195.0, "Animation", "")?;
         d.choose(mid, Motion::ALL, s.motion, Motion::label, Do::Motion)?;
-        let mid = d.row(TOP + 130.0, "Start with Windows", "")?;
+        let mid = d.row(TOP + 260.0, "Start with Windows", "")?;
         d.switch(mid, self.startup, Do::Startup)?;
-        let mid = d.row(TOP + 195.0, "Show on", "")?;
+        let mid = d.row(TOP + 325.0, "Show on", "")?;
         d.choose(mid, ShowOn::ALL, s.show_on, ShowOn::label, Do::ShowOn)
     }
 
@@ -552,27 +543,18 @@ impl Prefs {
             Do::Page(p) => {
                 self.page = p;
             }
-            Do::Restore => {
-                self.slot = 1;
-                app::change(true, |s| *s = Settings::default());
-            }
+            Do::Restore => app::change(true, |s| *s = Settings::default()),
             Do::Theme(v) => app::change(true, |s| s.theme = v),
             Do::Accent(v) => app::change(true, |s| s.accent = v),
             Do::Size(v) => app::change(true, |s| s.size = v),
             Do::Motion(v) => app::change(true, |s| s.motion = v),
-            Do::Slot(v) => self.slot = v,
-            Do::Bubble(v) => {
-                let slot = self.slot;
-                app::change(true, |s| s.set_bubble(slot, v));
-            }
-            Do::Reading(i) => {
-                // Only open the notch when that shows the difference.
-                let seen = |s: &Settings| s.bubbles.contains(&Bubble::Load);
-                let show = app::preview().is_some_and(|p| seen(&p.settings));
-                app::change(show, |s| s.toggle_reading(i));
-            }
+            Do::Arrange => app::arrange(),
+            Do::Cover(v) => app::change(opens_with(Piece::Music), |s| s.cover = v),
+            Do::Reading(i) => app::change(opens_with(Piece::Load), |s| {
+                s.toggle_reading(i);
+            }),
             Do::Popup(i) => app::change(false, |s| s.popups[i] = !s.popups[i]),
-            Do::Idle(v) => app::change(false, |s| s.idle = v),
+            Do::Hide => app::change(false, |s| s.hide = !s.hide),
             Do::OpenOn(v) => app::change(false, |s| s.open_on = v),
             Do::ShowOn(v) => app::change(true, |s| s.show_on = v),
             Do::Dim => app::change(false, |s| s.dim = !s.dim),
@@ -663,6 +645,11 @@ impl Prefs {
             _ => None,
         }
     }
+}
+
+/// Whether opening the notch would show a change to this piece.
+fn opens_with(piece: Piece) -> bool {
+    app::preview().is_some_and(|p| p.settings.open.iter().any(|o| o.piece == piece))
 }
 
 fn care(d: &mut Painter, s: &Settings) -> Result<()> {
